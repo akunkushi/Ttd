@@ -1,5 +1,5 @@
 --[[
-  TTD Macro v7 - Toilet Tower Defense (private server) - Delta mobile
+  TTD Macro v6 - Toilet Tower Defense (private server) - Delta mobile
   Fitur:
   - Rec hanya mencatat place / upgrade / sell yang BERHASIL
   - Place memakai koordinat dunia dari paket (tidak terpengaruh gerak karakter)
@@ -8,10 +8,6 @@
     tidak lanjut ke langkah berikutnya sebelum langkah sekarang berhasil
   - Auto speed x1 / x1.5 / x2, Auto skip wave, Auto play again
   - Save / Load / Hapus macro, Auto Play saat rejoin, config tersimpan otomatis
-  - v7: DI LOBBY skrip diam (tidak membaca cash/wave, tidak scan GUI, tidak auto skip/speed).
-        Deteksi baru hidup saat match berlangsung.
-  - v7: step yang tertahan (cash belum cukup / wave belum sesuai) langsung dijalankan begitu
-        syaratnya terpenuhi, termasuk di wave yang lebih baru dari wave saat rekam.
   Untuk auto-run saat rejoin: taruh skrip ini di folder Autoexecute Delta.
 ]]
 
@@ -90,8 +86,7 @@ end
 
 local DEF = {
     speedAuto = false, speedValue = 2, autoPlay = false, selected = "",
-    loop = false, autoSkip = false, autoAgain = false, speedPerMatch = true,
-    lobbyFilter = true,
+    loop = false, autoSkip = false, autoAgain = false, speedPerMatch = true, matchGate = true,
     maxTries = 40, minimized = false, macros = {},
 }
 local cfg = {}
@@ -116,7 +111,7 @@ local function new(class, props, parent)
 end
 
 local gui = Instance.new("ScreenGui")
-gui.Name = "TTDMacroV7"
+gui.Name = "TTDMacroV6"
 gui.ResetOnSpawn = false
 gui.DisplayOrder = 999
 do
@@ -161,7 +156,7 @@ local title = new("TextLabel", {
     Size = UDim2.new(1, 0, 0, 26),
     BackgroundColor3 = Color3.fromRGB(60, 60, 90),
     BorderSizePixel = 0,
-    Text = "  TTD Macro v7 (geser di sini)",
+    Text = "  TTD Macro v6 (geser di sini)",
     TextXAlignment = Enum.TextXAlignment.Left,
     TextColor3 = WHITE,
     Font = Enum.Font.GothamBold,
@@ -311,7 +306,7 @@ W.numBox = box("angka di layar", 4, 140, 120, 28, tabFrames[3])
 W.numCash = btn("Cari sbg Cash", 128, 140, 98, 28, BLUE, tabFrames[3])
 W.numWave = btn("Cari sbg Wave", 230, 140, 98, 28, BLUE, tabFrames[3])
 W.spdMatch = btn("Speed ulang tiap match: ON", 4, 174, 324, 28, ONC, tabFrames[3])
-W.lobbyFilter = btn("Filter Lobby: ON", 4, 208, 324, 28, ONC, tabFrames[3])
+W.gate = btn("Deteksi lobby/match: AUTO", 4, 208, 324, 28, ONC, tabFrames[3])
 
 -- Log
 W.copy = btn("Copy Log", 4, 2, 78, 26, ONC, tabFrames[4])
@@ -358,7 +353,7 @@ end
 local function applyMin(m)
     holder.Visible = not m
     main.Size = m and UDim2.fromOffset(150, 26) or UDim2.fromOffset(FW, FH)
-    title.Text = m and "  TTD v7" or "  TTD Macro v7 (geser di sini)"
+    title.Text = m and "  TTD v6" or "  TTD Macro v6 (geser di sini)"
     cfg.minimized = m
 end
 miniBtn.MouseButton1Click:Connect(function()
@@ -545,6 +540,59 @@ local function minCash(t0, t1)
     return m
 end
 
+-- STATE LOBBY / MATCH: di lobby skrip tidak membaca/mendeteksi apa pun
+local inMatch = false
+local matchId = 0
+local lobbySince = os.clock()
+local lastMatchT = -1e9
+
+local function guiVisible(node)
+    local c = node
+    while c and c ~= game do
+        if c:IsA("GuiObject") then
+            if not c.Visible then return false end
+        elseif c:IsA("LayerCollector") then
+            if not c.Enabled then return false end
+        end
+        c = c.Parent
+    end
+    if node:IsA("GuiObject") then
+        local ap, sz = node.AbsolutePosition, node.AbsoluteSize
+        if sz.X <= 0 or sz.Y <= 0 then return false end
+        local cam = workspace.CurrentCamera
+        local v = cam and cam.ViewportSize
+        if v and (ap.X + sz.X < 0 or ap.Y + sz.Y < 0 or ap.X > v.X or ap.Y > v.Y) then return false end
+    end
+    return true
+end
+
+local function specNode(spec)
+    if type(spec) ~= "string" or spec == "" then return nil, nil end
+    local p, a = spec:match("^(.-)@(.+)$")
+    if not p then p = spec end
+    return getNode(p), a
+end
+
+local function computeInMatch()
+    if not cfg.matchGate then return true end
+    local ok, res = pcall(function()
+        if cfg.waveSpec then
+            local node, a = specNode(cfg.waveSpec)
+            if not node then return false end
+            local v = readSpec(cfg.waveSpec, "wave")
+            if v == nil or v < 1 then return false end
+            if not a and node:IsA("GuiObject") and not guiVisible(node) then return false end
+            if cfg.cashSpec then
+                local cn, ca = specNode(cfg.cashSpec)
+                if cn and not ca and cn:IsA("GuiObject") and not guiVisible(cn) then return false end
+            end
+            return true
+        end
+        return workspace:FindFirstChild("Troops") ~= nil
+    end)
+    return ok and res == true
+end
+
 local function nameMatch(n, words)
     n = string.lower(n)
     for _, w in ipairs(words) do
@@ -725,57 +773,6 @@ local function ensureTroops()
     end
 end
 
-local function dropTroops()
-    if troopsConn then troopsConn:Disconnect() troopsConn = nil end
-    troops = nil
-    adds = {}
-end
-
-------------------------------------------------------------
--- STATUS MATCH (lobby = semua deteksi mati)
-------------------------------------------------------------
--- Match dianggap aktif jika folder workspace.Troops ada DAN (kalau wave terbaca) wave >= 1.
--- Dengan debounce: masuk match harus stabil 1 dtk, keluar match harus hilang 2 dtk.
--- Tombol "Filter Lobby" di Setelan bisa dimatikan kalau deteksi match salah.
-local M = { active = false, rawSince = nil, lastTrue = 0, enters = 0 }
-
-local function rawMatch()
-    if cfg.lobbyFilter == false then return true end
-    if not workspace:FindFirstChild("Troops") then return false end
-    if cfg.waveSpec then
-        local w = readSpec(cfg.waveSpec, "wave")
-        if w ~= nil and w < 1 then return false end
-    end
-    return true
-end
-
-local function updateMatch()
-    local now = os.clock()
-    if rawMatch() then
-        M.lastTrue = now
-        M.rawSince = M.rawSince or now
-        if not M.active and now - M.rawSince >= 1 then
-            M.active = true
-            M.enters = M.enters + 1
-            addLog("Match terdeteksi: deteksi cash/wave aktif.", "ok")
-        end
-    else
-        M.rawSince = nil
-        if M.active and now - M.lastTrue >= 2 then
-            M.active = false
-            cur.cash, cur.wave = nil, nil
-            hist = {}
-            addLog("Keluar dari match (lobby): semua deteksi dihentikan.", "warn")
-        end
-    end
-end
-
-local function needMatch()
-    if M.active then return true end
-    addLog("Hanya bisa saat match berlangsung (sekarang di lobby).", "warn")
-    return false
-end
-
 local LV = { "level", "lvl", "upgrade", "tier", "rank", "star", "path" }
 -- sig1: atribut/value bernama level-ish (ketat). sig2: semua atribut/value (longgar, dipakai bila cash tak terbaca)
 local function sigsOf(inst)
@@ -801,7 +798,7 @@ end
 
 local function regTower(tid, inst, pos)
     local s1, s2 = sigsOf(inst)
-    reg[tid] = { inst = inst, pos = posOf(inst) or pos, sig = s1, sig2 = s2, changes = {}, changes2 = {} }
+    reg[tid] = { inst = inst, pos = posOf(inst) or pos, sig = s1, sig2 = s2, changes = {}, changes2 = {}, lastAct = os.clock() }
     instToTid[inst] = tid
 end
 
@@ -858,7 +855,7 @@ local function waitNewTower(pos, since, timeout, strict)
 end
 
 -- hasil: "upgrade" | "sell" | nil
-local function verifyAction(tid, ts, cashB, timeout)
+local function verifyAction(tid, ts, cashB, timeout, minDrop)
     local r = reg[tid]
     if not r then return nil end
     local t0 = os.clock()
@@ -879,7 +876,7 @@ local function verifyAction(tid, ts, cashB, timeout)
         end
         if cashB then
             local mc = minCash(ts, os.clock())
-            if mc and mc < cashB - 0.5 then return "upgrade" end
+            if mc and mc < cashB - (minDrop or 0.5) then return "upgrade" end
         else
             -- cash tidak terbaca: pakai perubahan atribut apa pun sebagai bukti (kurang ketat)
             for i = #r.changes2, 1, -1 do
@@ -954,6 +951,7 @@ local speedSent = (ST.speedJob == game.JobId) and ST.speedSent or nil
 local speedT = 0
 local speedSrc = nil
 local speedBad = false
+local speedChecked = false
 
 local function readSpeed()
     if not speedSrc or speedBad then return nil end
@@ -1017,7 +1015,8 @@ local function detectSpeed()
 end
 
 local function applySpeed(reason)
-    if not cfg.speedAuto or not M.active then return end
+    if not cfg.speedAuto then return end
+    if cfg.matchGate and not inMatch then return end
     local target = cfg.speedValue
     local now = readSpeed()
     if now ~= nil then
@@ -1081,7 +1080,7 @@ local macro = {}
 local mode = "idle" -- "record" | "idle"
 local stopReq = false
 local learnMode = nil -- "skip" | "again"
-local PB = { running = false, i = 0, peak = 0, need = {}, wasActive = false }
+local PB = { running = false, i = 0, peak = 0 }
 local evCount = 0
 local refresh, refreshList
 
@@ -1226,46 +1225,28 @@ end)
 ------------------------------------------------------------
 local function opFor(st) return ST.ops[st.type] or st.op end
 
--- Syarat step: (1) sedang di match, (2) wave sekarang >= wave saat rekam, (3) cash >= biaya rekam.
--- Wave pakai ">=" jadi step yang direkam di wave 1 tetap valid di wave 2, 3, dst.
--- Kalau cash belum cukup, step TERTAHAN dan langsung jalan begitu cash cukup (tanpa jeda tambahan).
 local function waitConditions(st)
-    local lastLog, waited = 0, false
-    local idx = PB.i
+    local lastLog = 0
+    local lobbyStart = nil
     while PB.running and genOk() do
-        if not M.active then
-            if PB.wasActive then return "reset" end -- match sudah berakhir
-            if os.clock() - lastLog > 8 then
-                lastLog = os.clock()
-                addLog("[TUNGGU] masih di lobby, menunggu match dimulai...", "info")
-            end
-            task.wait(0.3)
+        if cfg.matchGate and not inMatch then
+            lobbyStart = lobbyStart or os.clock()
+            if os.clock() - lobbyStart > 12 then return "reset" end
+            task.wait(0.2)
         else
-            PB.wasActive = true
+            lobbyStart = nil
             if cur.wave and cur.wave > PB.peak then PB.peak = cur.wave end
             if cur.wave and PB.peak >= 3 and PB.peak - cur.wave >= 2 then return "reset" end
-            local needW = st.wave or 0
-            local needC = 0
-            if st.type ~= "sell" then needC = math.max(st.cash or 0, PB.need[idx] or 0) end
-            local okW = needW <= 0 or cur.wave == nil or cur.wave >= needW
-            local okC = needC <= 0 or cur.cash == nil or cur.cash >= needC
-            if okW and okC then
-                if waited then
-                    addLog(string.format("[LANJUT] step %d %s jalan sekarang (rekam wave %s, kini wave %s) | cash %s",
-                        idx, st.type, tostring(needW), tostring(cur.wave or "-"), fmt(cur.cash)), "ok")
-                end
-                return true
-            end
-            waited = true
+            local needWave = (st.wave or 0) > 0 and cur.wave ~= nil
+            local needCash = st.type ~= "sell" and (st.cash or 0) > 0 and cur.cash ~= nil
+            local okW = (not needWave) or cur.wave >= st.wave
+            local okC = (not needCash) or cur.cash >= st.cash
+            if okW and okC then return true end
             if os.clock() - lastLog > 3 then
                 lastLog = os.clock()
-                local msg = "[TERTAHAN] step " .. idx .. " " .. st.type
-                if not okW then
-                    msg = msg .. " menunggu wave " .. tostring(cur.wave) .. "/" .. tostring(needW)
-                elseif cur.wave and needW > 0 and cur.wave > needW then
-                    msg = msg .. " (rekam wave " .. needW .. ", kini wave " .. cur.wave .. ")"
-                end
-                if not okC then msg = msg .. " menunggu cash " .. fmt(cur.cash) .. "/" .. fmt(needC) end
+                local msg = "[TUNGGU] step " .. PB.i .. " " .. st.type
+                if not okW then msg = msg .. " wave " .. tostring(cur.wave) .. "/" .. tostring(st.wave) end
+                if not okC then msg = msg .. " cash " .. fmt(cur.cash) .. "/" .. fmt(st.cash) end
                 addLog(msg, "info")
             end
             task.wait(0.1)
@@ -1275,11 +1256,18 @@ local function waitConditions(st)
 end
 
 -- true = sukses, "skip" = dilewati (tower sudah tidak ada), "stop" = hentikan, false,why = gagal
+local function fireGap()
+    local g = 0.35 - (os.clock() - (PB.lastFire or 0))
+    if g > 0 then task.wait(g) end
+    PB.lastFire = os.clock()
+end
+
 local function attemptStep(st)
     if st.type == "place" then
         local pkt = { opFor(st) }
         for _, v in ipairs(st.rest) do pkt[#pkt + 1] = decVal(v) end
         local pos = Vector3.new(st.pos[1], st.pos[2], st.pos[3])
+        fireGap()
         local t0 = os.clock()
         local cashB = cur.cash
         fire(pkt)
@@ -1297,18 +1285,35 @@ local function attemptStep(st)
         addLog("[SKIP] step " .. PB.i .. " " .. st.type .. ": tower #" .. st.tid .. " sudah tidak ada", "warn")
         return "skip"
     end
+    -- beri waktu tower "settle": server sering menolak aksi tepat setelah place/upgrade sebelumnya
+    local age = os.clock() - (r.lastAct or 0)
+    if age < 1.0 then task.wait(1.0 - age) end
+    if not alive(r.inst) then
+        addLog("[SKIP] step " .. PB.i .. " " .. st.type .. ": tower #" .. st.tid .. " sudah tidak ada", "warn")
+        return "skip"
+    end
+    fireGap()
     local t0 = os.clock()
     local cashB = cur.cash
     fire({ opFor(st), r.inst })
-    local res = verifyAction(st.tid, t0, cashB, 3)
+    local minDrop = 0.5
+    if st.type == "upgrade" and (st.cash or 0) > 0 then minDrop = math.max(0.5, st.cash * 0.5) end
+    local res = verifyAction(st.tid, t0, cashB, 3, minDrop)
+    if res == nil and st.type == "upgrade" then
+        -- lihat sekali lagi sebelum menyatakan gagal (hindari upgrade ganda karena salah baca)
+        res = verifyAction(st.tid, t0, cashB, 2, minDrop)
+    end
     if st.type == "upgrade" then
         if res == "upgrade" then
+            r.lastAct = os.clock()
             addLog(string.format("[PLAY #%d] upgrade #%d OK | cash %s wave %s", PB.i, st.tid, fmt(cur.cash), tostring(cur.wave or "-")), "ok")
             return true
         elseif res == "sell" then
             addLog("[STOP] upgrade malah menjual tower #" .. st.tid .. ". Opcode kemungkinan berubah, rekam ulang macro.", "warn")
             return "stop"
         end
+        addLog(string.format("[DIAG] upgrade #%d gagal: cash %s (rekaman butuh %s), wave %s, level '%s', tower hidup %s",
+            st.tid, fmt(cur.cash), fmt(st.cash), tostring(cur.wave or "-"), tostring(r.sig), tostring(alive(r.inst))), "info")
         return false, "tidak ada perubahan"
     else
         if res == "sell" then
@@ -1337,10 +1342,6 @@ local function execStep(st)
         if res == "stop" then return false end
         -- kegagalan karena cash kurang tidak dihitung ke batas percobaan
         local cost = st.cash or 0
-        -- harga asli bisa lebih tinggi dari catatan: naikkan syarat cash sementara (hanya di memori)
-        if cost > 0 and cur.cash ~= nil and cur.cash < cost * 1.5 then
-            PB.need[PB.i] = math.max(PB.need[PB.i] or 0, cur.cash + math.max(1, math.floor(cost * 0.15)))
-        end
         if cost <= 0 or cur.cash == nil or cur.cash >= cost * 1.5 then
             tries = tries + 1
         end
@@ -1350,8 +1351,14 @@ local function execStep(st)
         end
         addLog(string.format("[RETRY] step %d %s gagal (%s) | cash %s wave %s",
             PB.i, st.type, tostring(reason or "?"), fmt(cur.cash), tostring(cur.wave or "-")), "warn")
+        local cashFail = cur.cash
         local t0 = os.clock()
         while PB.running and os.clock() - t0 < 1 do task.wait(0.1) end
+        -- kemungkinan biaya sebenarnya lebih besar dari rekaman: tunggu cash naik dulu (maks 6 dtk)
+        if cashFail and st.type ~= "sell" then
+            local t1 = os.clock()
+            while PB.running and (cur.cash or 0) <= cashFail + 0.5 and os.clock() - t1 < 6 do task.wait(0.2) end
+        end
         local c = waitConditions(st)
         if c == "reset" then return "reset" end
         if c ~= true then return false end
@@ -1362,13 +1369,16 @@ end
 local function runOnce()
     reg, instToTid = {}, {}
     PB.peak = cur.wave or 0
-    PB.need, PB.wasActive = {}, false
     for i, st in ipairs(macro) do
         if not PB.running or not genOk() then return "stopped" end
         PB.i = i
         local c = waitConditions(st)
         if c == false then return "stopped" end
         if c == "reset" then return "reset" end
+        if cur.wave and (st.wave or 0) > 0 and cur.wave > st.wave then
+            addLog(string.format("[CATCH-UP] step %d %s: rekaman wave %s, sekarang wave %s -> langsung dijalankan",
+                i, st.type, tostring(st.wave), tostring(cur.wave)), "info")
+        end
         local r = execStep(st)
         if r == "reset" then return "reset" end
         if r ~= true then return "fail" end
@@ -1377,7 +1387,6 @@ local function runOnce()
 end
 
 local function matchReset()
-    if PB.wasActive and not M.active then return true end
     if cur.wave and PB.peak >= 2 and cur.wave < PB.peak then return true end
     local n, any = 0, false
     for _, r in pairs(reg) do
@@ -1408,8 +1417,14 @@ local function startPlay()
     refresh()
     task.spawn(function()
         local okAll, err = pcall(function()
-            applySpeed("play")
             while PB.running and genOk() do
+                if cfg.matchGate and not inMatch then
+                    addLog("Belum dalam match. Menunggu match dimulai...", "warn")
+                    while PB.running and genOk() and not inMatch do task.wait(0.5) end
+                    if not PB.running then break end
+                    task.wait(2)
+                end
+                applySpeed("play")
                 addLog("Play macro (" .. #macro .. " langkah) | cash " .. fmt(cur.cash) .. " wave " .. tostring(cur.wave or "-"), "warn")
                 local res = runOnce()
                 if not PB.running then break end
@@ -1425,7 +1440,7 @@ local function startPlay()
                     task.wait(1.5)
                 elseif res == "reset" then
                     if not cfg.loop then
-                        addLog("Match berakhir/baru terdeteksi, playback dihentikan.", "warn")
+                        addLog("Match berakhir / match baru terdeteksi, playback dihentikan.", "warn")
                         break
                     end
                     addLog("Match baru terdeteksi. Ulang macro dari awal.", "warn")
@@ -1570,7 +1585,7 @@ refresh = function()
     end
     setT(W.autoPlay, cfg.autoPlay, "Auto Play: ON", "Auto Play: OFF")
     setT(W.spdMatch, cfg.speedPerMatch, "Speed ulang tiap match: ON", "Speed ulang tiap match: OFF")
-    setT(W.lobbyFilter, cfg.lobbyFilter ~= false, "Filter Lobby: ON (diam di lobby)", "Filter Lobby: OFF (selalu deteksi)")
+    setT(W.gate, cfg.matchGate, "Deteksi lobby/match: AUTO (ON)", "Deteksi lobby/match: OFF (selalu aktif)")
     local mt = tonumber(cfg.maxTries) or 40
     W.tries.Text = "Coba: " .. (mt == 0 and "INF" or tostring(mt))
 end
@@ -1586,10 +1601,6 @@ W.rec.MouseButton1Click:Connect(function()
     end
     if PB.running then
         addLog("Stop playback dulu sebelum Rec.", "warn")
-        return
-    end
-    if not M.active then
-        addLog("Rec hanya bisa saat match berlangsung (sekarang di lobby).", "warn")
         return
     end
     if not installHook() then
@@ -1729,11 +1740,8 @@ W.autoPlay.MouseButton1Click:Connect(function()
     addLog("Auto Play saat join: " .. (cfg.autoPlay and ("ON (" .. cfg.selected .. ")") or "OFF"), "ok")
 end)
 
-W.detCash.MouseButton1Click:Connect(function()
-    if needMatch() then task.spawn(runDetect, "cash") end
-end)
+W.detCash.MouseButton1Click:Connect(function() task.spawn(runDetect, "cash") end)
 local function byNumber(kind)
-    if not needMatch() then return end
     local n = tonumber((W.numBox.Text:gsub(",", "")))
     if not n then
         addLog("Isi angka yang tampil di layar dulu (contoh: 565 untuk cash, 6 untuk wave).", "warn")
@@ -1742,26 +1750,24 @@ local function byNumber(kind)
     task.spawn(runDetect, kind, false, n)
 end
 W.numCash.MouseButton1Click:Connect(function() byNumber("cash") end)
+W.gate.MouseButton1Click:Connect(function()
+    cfg.matchGate = not cfg.matchGate
+    saveCfg()
+    refresh()
+    addLog("Deteksi lobby/match: " .. (cfg.matchGate and "AUTO (diam di lobby)." or "OFF (skrip selalu aktif)."), "ok")
+end)
 W.spdMatch.MouseButton1Click:Connect(function()
     cfg.speedPerMatch = not cfg.speedPerMatch
     saveCfg()
     refresh()
 end)
 W.numWave.MouseButton1Click:Connect(function() byNumber("wave") end)
-W.detWave.MouseButton1Click:Connect(function()
-    if needMatch() then task.spawn(runDetect, "wave") end
-end)
-W.lobbyFilter.MouseButton1Click:Connect(function()
-    cfg.lobbyFilter = not (cfg.lobbyFilter ~= false)
-    saveCfg()
-    refresh()
-    addLog("Filter Lobby " .. (cfg.lobbyFilter and "ON: diam di lobby." or "OFF: deteksi selalu aktif."), "ok")
-end)
+W.detWave.MouseButton1Click:Connect(function() task.spawn(runDetect, "wave") end)
 W.cekVal.MouseButton1Click:Connect(function()
-    addLog("Match aktif: " .. tostring(M.active) .. " | filter lobby: " .. tostring(cfg.lobbyFilter ~= false), "info")
-    if M.active then sample() end
-    addLog("Cash: " .. fmt(cur.cash) .. " <- " .. tostring(cfg.cashSpec), "info")
-    addLog("Wave: " .. tostring(cur.wave or "-") .. " <- " .. tostring(cfg.waveSpec), "info")
+    addLog("Cash: " .. fmt(readSpec(cfg.cashSpec, "cash")) .. " <- " .. tostring(cfg.cashSpec), "info")
+    addLog("Wave: " .. tostring(readSpec(cfg.waveSpec, "wave") or "-") .. " <- " .. tostring(cfg.waveSpec), "info")
+    addLog("Status: " .. (inMatch and "DALAM MATCH" or "LOBBY / tidak dalam match") ..
+        " | gate " .. tostring(cfg.matchGate) .. " | match #" .. matchId, "info")
     addLog("Speed terbaca: " .. tostring(readSpeed()) .. " <- " .. tostring(speedSrc) ..
         " | terkirim: " .. tostring(speedSent), "info")
     local nt = 0
@@ -1776,7 +1782,7 @@ W.cashSet.MouseButton1Click:Connect(function()
     cfg.cashSpec = (t ~= "") and t or nil
     nodeCache = {}
     saveCfg()
-    if M.active then sample() end
+    sample()
     addLog("Path cash diset. Nilai: " .. fmt(cur.cash), "ok")
 end)
 W.waveSet.MouseButton1Click:Connect(function()
@@ -1784,7 +1790,7 @@ W.waveSet.MouseButton1Click:Connect(function()
     cfg.waveSpec = (t ~= "") and t or nil
     nodeCache = {}
     saveCfg()
-    if M.active then sample() end
+    sample()
     addLog("Path wave diset. Nilai: " .. tostring(cur.wave or "-"), "ok")
 end)
 W.tries.MouseButton1Click:Connect(function()
@@ -1843,30 +1849,59 @@ end)
 ------------------------------------------------------------
 -- LOOP LATAR
 ------------------------------------------------------------
--- sampler cash/wave + tower (+ cari ulang otomatis kalau nilai tidak terbaca)
+-- sampler cash/wave + tower. Di lobby: tidak membaca, tidak mencari, tidak melacak apa pun.
 task.spawn(function()
     local tick = 0
     local nilSec = { cash = 0, wave = 0 }
     local lastDet = { cash = 0, wave = 0 }
     local detecting = false
+    local prevIn = false
     while genOk() and gui.Parent do
         tick = tick + 1
-        pcall(updateMatch)
-        if not M.active then
-            -- LOBBY: tidak baca cash/wave, tidak scan GUI, tidak lacak tower
-            pcall(dropTroops)
-            nilSec.cash, nilSec.wave = 0, 0
-            task.wait(0.2)
-            continue
-        end
         pcall(ensureTroops)
         if tick % 20 == 0 and (not ST.remote or not ST.remote.Parent) then pcall(findRemote) end
-        pcall(sample)
-        if tick % 2 == 0 then pcall(updateSigs) end
-        if tick % 10 == 0 then
+
+        if tick % 3 == 0 then
+            local now = computeInMatch()
+            if now and not prevIn then
+                local newId = false
+                if os.clock() - lobbySince >= 5 or matchId == 0 then
+                    matchId = matchId + 1
+                    newId = true
+                end
+                addLog("Match berlangsung (match #" .. matchId .. ").", "ok")
+                if newId then
+                    if matchId > 1 and cfg.speedPerMatch then speedSent = nil end
+                    task.spawn(function()
+                        if not speedChecked then
+                            speedChecked = true
+                            pcall(detectSpeed)
+                        end
+                        task.wait(2)
+                        applySpeed("match mulai")
+                    end)
+                end
+            elseif prevIn and not now then
+                lobbySince = os.clock()
+                addLog("Tidak dalam match (lobby). Deteksi dijeda.", "info")
+            end
+            if now then lastMatchT = os.clock() end
+            prevIn = now
+            inMatch = now
+        end
+
+        if inMatch then
+            pcall(sample)
+            if tick % 2 == 0 then pcall(updateSigs) end
+        else
+            cur.cash, cur.wave = nil, nil
+        end
+
+        -- cari ulang otomatis hanya jika sedang match (atau ada tanda match: folder Troops)
+        if tick % 10 == 0 and (inMatch or not cfg.matchGate or workspace:FindFirstChild("Troops") ~= nil) then
             for _, kind in ipairs({ "cash", "wave" }) do
                 local spec = (kind == "cash") and cfg.cashSpec or cfg.waveSpec
-                local val = (kind == "cash") and cur.cash or cur.wave
+                local val = spec and readSpec(spec, kind) or nil
                 if spec ~= nil and val ~= nil then nilSec[kind] = 0 else nilSec[kind] = nilSec[kind] + 1 end
                 if (spec == nil or nilSec[kind] >= 8) and not detecting and os.clock() - lastDet[kind] > 20 then
                     lastDet[kind] = os.clock()
@@ -1893,10 +1928,10 @@ task.spawn(function()
         else
             info = "Macro " .. #macro
         end
-        if M.active then
-            status1.Text = string.format("Cash: %s | Wave: %s | %s", fmt(cur.cash), tostring(cur.wave or "-"), info)
+        if cfg.matchGate and not inMatch then
+            status1.Text = "Lobby: deteksi dijeda | " .. info
         else
-            status1.Text = "Lobby: deteksi mati | " .. info
+            status1.Text = string.format("Cash: %s | Wave: %s | %s", fmt(cur.cash), tostring(cur.wave or "-"), info)
         end
         task.wait(0.3)
     end
@@ -1905,38 +1940,29 @@ end)
 -- auto skip / again (paket default, tanpa Learn) + deteksi match baru (ketat) untuk speed
 task.spawn(function()
     local tSkip, tAgain = 0, 0
-    local peakWave, lastMatchT, seenEnter = 0, 0, 0
+    local peakWave, lastNewT = 0, 0
     while genOk() and gui.Parent do
         task.wait(0.5)
         tSkip, tAgain = tSkip + 0.5, tAgain + 0.5
-        if cfg.autoSkip and M.active and tSkip >= 2 and ST.remote then
+        local active = (not cfg.matchGate) or inMatch
+        local againOk = (not cfg.matchGate) or inMatch or (os.clock() - lastMatchT < 120)
+        if cfg.autoSkip and active and tSkip >= 2 and ST.remote then
             tSkip = 0
             pcall(fire, cfg.skip or DEF_SKIP)
         end
-        -- Play Again boleh jalan sebentar (90 dtk) setelah match usai, karena tombolnya muncul di layar akhir match
-        local againOk = M.active or (M.lastTrue > 0 and os.clock() - M.lastTrue < 90)
         if cfg.autoAgain and againOk and tAgain >= 4 and ST.remote then
             tAgain = 0
             pcall(fire, cfg.again or DEF_AGAIN)
         end
-        if M.enters ~= seenEnter then
-            local first = (seenEnter == 0)
-            seenEnter = M.enters
-            peakWave = 0
-            lastMatchT = os.clock()
-            if not first and cfg.speedAuto and cfg.speedPerMatch then
-                speedSent = nil
-                addLog("Match baru terdeteksi, speed diterapkan sekali.", "info")
-                task.delay(4, function() applySpeed("match baru") end)
-            end
-        end
-        local w = M.active and cur.wave or nil
+        local w = inMatch and cur.wave or nil
+        if not inMatch then peakWave = 0 end
         if w then
             if w > peakWave then peakWave = w end
-            -- match baru: wave sebelumnya >= 3, sekarang turun >= 2 dan kembali <= 2, jeda >= 45 dtk
-            if peakWave >= 3 and peakWave - w >= 2 and w <= 2 and os.clock() - lastMatchT > 45 then
-                lastMatchT = os.clock()
+            -- match baru (tanpa lewat lobby): wave sebelumnya >= 3, turun >= 2 dan kembali <= 2
+            if peakWave >= 3 and peakWave - w >= 2 and w <= 2 and os.clock() - lastNewT > 45 then
+                lastNewT = os.clock()
                 peakWave = w
+                matchId = matchId + 1
                 if cfg.speedAuto and cfg.speedPerMatch then
                     speedSent = nil
                     addLog("Match baru terdeteksi, speed diterapkan sekali.", "info")
@@ -1957,7 +1983,7 @@ refresh()
 
 findRemote()
 local hookOk = installHook()
-addLog("TTD Macro v7 siap. Remote: " .. (ST.remote and "OK" or "TIDAK KETEMU") ..
+addLog("TTD Macro v6 siap. Remote: " .. (ST.remote and "OK" or "TIDAK KETEMU") ..
     " | Hook: " .. (hookOk and "OK" or "TIDAK ADA") ..
     " | File: " .. (hasFS and "OK" or "memori saja"), (ST.remote and hookOk) and "ok" or "warn")
 
@@ -1965,29 +1991,23 @@ if cfg.selected ~= "" then loadMacro(cfg.selected, true) end
 
 task.spawn(function()
     task.wait(1)
-    -- tunggu sampai benar-benar masuk match; selama di lobby tidak ada deteksi apa pun
-    while genOk() and gui.Parent and not M.active do task.wait(0.5) end
-    if not (genOk() and gui.Parent) then return end
-    if not cfg.cashSpec then addLog("Cash belum diset, mencari otomatis... (atau pakai 'Cari sbg Cash' di Setelan)", "warn") end
-    pcall(detectSpeed)
-    if cfg.speedAuto then
-        task.wait(2)
-        applySpeed("startup")
+    if not cfg.cashSpec or not cfg.waveSpec then
+        addLog("Cash/wave belum diset: dicari otomatis saat match berlangsung (atau pakai 'Cari sbg ...' di Setelan).", "warn")
     end
+end)
 
-    if cfg.autoPlay and cfg.selected ~= "" and #macro > 0 then
-        addLog("Auto Play: menunggu match siap...", "warn")
-        local t0 = os.clock()
-        while genOk() and gui.Parent do
-            local ready = M.active and ST.remote ~= nil
-            if cur.wave ~= nil and cur.wave < 1 then ready = false end
-            if ready and os.clock() - t0 >= 5 then break end
-            if os.clock() - t0 > 90 then break end
-            task.wait(0.5)
-        end
-        if genOk() and gui.Parent and not PB.running and mode ~= "record" then
-            addLog("Auto Play: mulai macro '" .. cfg.selected .. "'.", "ok")
-            startPlay()
+-- auto play: jalankan macro otomatis saat match dimulai (sekali per match)
+task.spawn(function()
+    local lastId = 0
+    while genOk() and gui.Parent do
+        task.wait(0.5)
+        if inMatch and matchId ~= lastId then
+            lastId = matchId
+            if cfg.autoPlay and cfg.selected ~= "" and #macro > 0 and not PB.running and mode ~= "record" then
+                addLog("Auto Play: match dimulai, macro '" .. cfg.selected .. "' berjalan sebentar lagi...", "warn")
+                task.wait(3)
+                if genOk() and inMatch and not PB.running and mode ~= "record" then startPlay() end
+            end
         end
     end
 end)
