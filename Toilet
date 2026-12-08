@@ -86,7 +86,7 @@ end
 
 local DEF = {
     speedAuto = false, speedValue = 2, autoPlay = false, selected = "",
-    loop = false, autoSkip = false, autoAgain = false,
+    loop = false, autoSkip = false, autoAgain = false, speedPerMatch = true,
     maxTries = 40, minimized = false, macros = {},
 }
 local cfg = {}
@@ -274,7 +274,7 @@ new("TextLabel", {
     Font = Enum.Font.Gotham, TextSize = 10,
     Text = "Rec: place/upgrade/sell saja, yang gagal tidak dicatat. Play menunggu cash & wave cukup, "
         .. "tidak lanjut sebelum langkah berhasil. Learn Skip/Again: tekan tombolnya lalu klik "
-        .. "tombol itu sekali di game.",
+        .. "tombol itu sekali di game (opsional, hanya jika opcode berubah).",
 }, tabFrames[1])
 
 -- Macro
@@ -301,6 +301,11 @@ W.cashSet = btn("Set Cash", 254, 38, 74, 28, ONC, tabFrames[3])
 W.waveBox = box("path wave", 4, 72, 246, 28, tabFrames[3])
 W.waveSet = btn("Set Wave", 254, 72, 74, 28, ONC, tabFrames[3])
 W.resetCfg = btn("Reset Config", 4, 106, 120, 28, RED, tabFrames[3])
+W.resetPk = btn("Pakai Paket Default", 128, 106, 200, 28, BLUE, tabFrames[3])
+W.numBox = box("angka di layar", 4, 140, 120, 28, tabFrames[3])
+W.numCash = btn("Cari sbg Cash", 128, 140, 98, 28, BLUE, tabFrames[3])
+W.numWave = btn("Cari sbg Wave", 230, 140, 98, 28, BLUE, tabFrames[3])
+W.spdMatch = btn("Speed ulang tiap match: ON", 4, 174, 324, 28, ONC, tabFrames[3])
 
 -- Log
 W.copy = btn("Copy Log", 4, 2, 78, 26, ONC, tabFrames[4])
@@ -396,6 +401,7 @@ local function fmt(n)
 end
 
 local function parseNum(s, kind)
+    s = (s:gsub("<[^>]+>", ""))
     if kind == "wave" then
         local w = string.lower(s):match("wave%D*(%d+)")
         if w then return tonumber(w) end
@@ -410,17 +416,77 @@ local function parseNum(s, kind)
     return n
 end
 
+-- Spec path: "PG:a/b#2/c" (PlayerGui), "LP:..." (LocalPlayer), atau path game biasa.
+-- "#k" = anak ke-k yang namanya sama (GUI sering punya nama kembar).
 local nodeCache = {}
+
+local function childByNameIdx(parent, seg)
+    local name, idx = seg:match("^(.-)#(%d+)$")
+    if not name then return parent:FindFirstChild(seg) end
+    idx = tonumber(idx)
+    local k = 0
+    for _, c in ipairs(parent:GetChildren()) do
+        if c.Name == name then
+            k = k + 1
+            if k == idx then return c end
+        end
+    end
+    return nil
+end
+
 local function getNode(path)
     local n = nodeCache[path]
     if n and n.Parent then return n end
-    local cur = game
-    for part in string.gmatch(path, "[^%.]+") do
-        cur = cur and cur:FindFirstChild(part)
-        if not cur then break end
+    local root, rest, slash = game, path, false
+    local pre = path:sub(1, 3)
+    if pre == "PG:" then
+        root = lp:FindFirstChild("PlayerGui")
+        rest = path:sub(4)
+        slash = true
+    elseif pre == "LP:" then
+        root = lp
+        rest = path:sub(4)
+        slash = true
+    elseif path:find("/", 1, true) then
+        slash = true
     end
-    nodeCache[path] = cur
-    return cur
+    local curN = root
+    for part in string.gmatch(rest, slash and "[^/]+" or "[^%.]+") do
+        if not curN then break end
+        curN = childByNameIdx(curN, part)
+    end
+    nodeCache[path] = curN
+    return curN
+end
+
+local function nodeSpec(node, attr)
+    local pg = lp:FindFirstChild("PlayerGui")
+    local root, prefix
+    if pg and node:IsDescendantOf(pg) then
+        root, prefix = pg, "PG:"
+    elseif node == lp or node:IsDescendantOf(lp) then
+        root, prefix = lp, "LP:"
+    else
+        root, prefix = game, ""
+    end
+    local chain = {}
+    local c = node
+    while c and c ~= root do
+        local p = c.Parent
+        if not p then break end
+        local same, idx = 0, 0
+        for _, sib in ipairs(p:GetChildren()) do
+            if sib.Name == c.Name then
+                same = same + 1
+                if sib == c then idx = same end
+            end
+        end
+        table.insert(chain, 1, c.Name .. ((same > 1) and ("#" .. idx) or ""))
+        c = p
+    end
+    local spec = prefix .. table.concat(chain, "/")
+    if attr then spec = spec .. "@" .. attr end
+    return spec
 end
 
 local function readSpec(spec, kind)
@@ -481,43 +547,39 @@ local function nameMatch(n, words)
     return false
 end
 
-local function detect(kind)
-    local words = (kind == "cash") and { "cash", "money", "coin", "gold", "balance" } or { "wave" }
-    local found = {}
-    local function add(pri, spec, val) found[#found + 1] = { pri = pri, spec = spec, val = val } end
+local function scanSources(kind, pred)
+    local out = {}
+    local function add(pri, node, attr, val, txt)
+        local ok, spec = pcall(nodeSpec, node, attr)
+        if ok then out[#out + 1] = { pri = pri, spec = spec, val = val, txt = txt } end
+    end
     local function attrs(inst, pri)
         local ok, a = pcall(function() return inst:GetAttributes() end)
         if ok then
             for k, v in pairs(a) do
-                if type(v) == "number" and nameMatch(k, words) then
-                    add(pri, inst:GetFullName() .. "@" .. k, v)
-                end
+                if type(v) == "number" and pred("attr", k, v, nil) then add(pri, inst, k, v) end
             end
         end
     end
     attrs(lp, 1)
     attrs(workspace, 4)
     attrs(RS, 4)
-    local ls = lp:FindFirstChild("leaderstats")
-    if ls then
-        for _, c in ipairs(ls:GetChildren()) do
-            if c:IsA("ValueBase") and nameMatch(c.Name, words) and tonumber(c.Value) then
-                add(2, c:GetFullName(), tonumber(c.Value))
-            end
-        end
-    end
     local n = 0
     for _, d in ipairs(lp:GetDescendants()) do
         n = n + 1
         if n % 500 == 0 then task.wait() end
-        if d:IsA("ValueBase") and d.Parent ~= ls and nameMatch(d.Name, words) and tonumber(d.Value) then
-            add(3, d:GetFullName(), tonumber(d.Value))
+        if d:IsA("ValueBase") then
+            local v = tonumber(d.Value)
+            if v and pred("value", d.Name, v, nil) then
+                add((d.Parent and d.Parent.Name == "leaderstats") and 2 or 3, d, nil, v)
+            end
         end
     end
     for _, root in ipairs({ RS, workspace }) do
         for _, c in ipairs(root:GetChildren()) do
-            if c:IsA("ValueBase") and nameMatch(c.Name, words) and tonumber(c.Value) then
-                add(4, c:GetFullName(), tonumber(c.Value))
+            if c:IsA("ValueBase") then
+                local v = tonumber(c.Value)
+                if v and pred("value", c.Name, v, nil) then add(4, c, nil, v) end
             end
         end
     end
@@ -529,35 +591,74 @@ local function detect(kind)
             if m % 400 == 0 then task.wait() end
             if (d:IsA("TextLabel") or d:IsA("TextButton")) and not d:IsDescendantOf(gui) then
                 local txt = d.Text or ""
-                if string.find(txt, "%d") then
-                    local ok2
-                    if kind == "cash" then
-                        ok2 = string.find(txt, "%$") ~= nil or nameMatch(d.Name, words)
-                    else
-                        ok2 = string.find(string.lower(txt), "wave", 1, true) ~= nil or nameMatch(d.Name, words)
-                    end
-                    if ok2 then
-                        local v = parseNum(txt, kind)
-                        if v then add(5, d:GetFullName(), v) end
+                if txt ~= "" and string.find(txt, "%d") then
+                    local v = parseNum(txt, kind)
+                    if v ~= nil and pred("gui", d.Name, v, txt) then
+                        local pri = 5
+                        if not d.Visible then pri = 15 end
+                        if kind == "wave" and string.find(string.lower(txt), "wave", 1, true) then pri = pri - 1 end
+                        add(pri, d, nil, v, txt)
                     end
                 end
             end
         end
     end
-    table.sort(found, function(a, b) return a.pri < b.pri end)
-    return found
+    return out
 end
 
-local function runDetect(kind, quiet)
-    if not quiet then addLog("Mencari " .. kind .. "...", "warn") end
-    local ok, res = pcall(detect, kind)
+-- target = angka yang tampil di layar (opsional). Tanpa target: cari berdasarkan nama.
+local function detectCandidates(kind, target)
+    local words = (kind == "cash") and { "cash", "money", "coin", "gold", "balance" } or { "wave" }
+    local pred
+    if target then
+        pred = function(t, name, v, txt)
+            if v == nil then return false end
+            if kind == "wave" then return v == target end
+            return math.abs(v - target) <= math.max(10, target * 0.1)
+        end
+    else
+        pred = function(t, name, v, txt)
+            if t == "gui" then
+                if kind == "cash" then
+                    return string.find(txt, "%$") ~= nil or nameMatch(name, words)
+                end
+                return string.find(string.lower(txt), "wave", 1, true) ~= nil or nameMatch(name, words)
+            end
+            return nameMatch(name, words)
+        end
+    end
+    local found = scanSources(kind, pred)
+    local valid = {}
+    for _, e in ipairs(found) do
+        if readSpec(e.spec, kind) ~= nil then
+            e.diff = target and math.abs(e.val - target) or 0
+            valid[#valid + 1] = e
+        end
+    end
+    table.sort(valid, function(a, b)
+        if a.pri ~= b.pri then return a.pri < b.pri end
+        return a.diff < b.diff
+    end)
+    return valid
+end
+
+local warnedNone = {}
+local function runDetect(kind, quiet, target)
+    if not quiet then
+        addLog("Mencari " .. kind .. (target and (" (angka " .. tostring(target) .. ")") or "") .. "...", "warn")
+    end
+    local ok, res = pcall(detectCandidates, kind, target)
     if not ok then
         addLog("Detect error: " .. tostring(res), "warn")
-        return
+        return false
     end
     if #res == 0 then
-        addLog(kind .. " tidak ketemu otomatis. Isi path manual di tab Setelan.", "warn")
-        return
+        if not quiet or not warnedNone[kind] then
+            warnedNone[kind] = true
+            addLog(kind .. " tidak ketemu" .. (target and " dengan angka itu." or " otomatis.") ..
+                " Coba 'Cari sbg ...' (isi angka di layar) di tab Setelan.", "warn")
+        end
+        return false
     end
     if not quiet then
         for i = 1, math.min(#res, 8) do
@@ -574,7 +675,8 @@ local function runDetect(kind, quiet)
     end
     nodeCache = {}
     saveCfg()
-    addLog(kind .. " dipakai: " .. best.spec, "ok")
+    addLog(kind .. " dipakai: " .. best.spec .. " (nilai " .. tostring(best.val) .. ")", "ok")
+    return true
 end
 
 ------------------------------------------------------------
@@ -618,35 +720,47 @@ local function ensureTroops()
 end
 
 local LV = { "level", "lvl", "upgrade", "tier", "rank", "star", "path" }
-local function sigOf(inst)
-    local parts = {}
+-- sig1: atribut/value bernama level-ish (ketat). sig2: semua atribut/value (longgar, dipakai bila cash tak terbaca)
+local function sigsOf(inst)
+    local a, b = {}, {}
     pcall(function()
         for k, v in pairs(inst:GetAttributes()) do
-            if nameMatch(k, LV) then parts[#parts + 1] = k .. "=" .. tostring(v) end
+            local x = k .. "=" .. tostring(v)
+            b[#b + 1] = x
+            if nameMatch(k, LV) then a[#a + 1] = x end
         end
         for _, d in ipairs(inst:GetDescendants()) do
-            if d:IsA("ValueBase") and nameMatch(d.Name, LV) then
-                parts[#parts + 1] = d.Name .. "=" .. tostring(d.Value)
+            if d:IsA("ValueBase") then
+                local x = d.Name .. "=" .. tostring(d.Value)
+                b[#b + 1] = x
+                if nameMatch(d.Name, LV) then a[#a + 1] = x end
             end
         end
     end)
-    table.sort(parts)
-    return table.concat(parts, ";")
+    table.sort(a)
+    table.sort(b)
+    return table.concat(a, ";"), table.concat(b, ";")
 end
 
 local function regTower(tid, inst, pos)
-    reg[tid] = { inst = inst, pos = posOf(inst) or pos, sig = sigOf(inst), changes = {} }
+    local s1, s2 = sigsOf(inst)
+    reg[tid] = { inst = inst, pos = posOf(inst) or pos, sig = s1, sig2 = s2, changes = {}, changes2 = {} }
     instToTid[inst] = tid
 end
 
 local function updateSigs()
     for _, r in pairs(reg) do
         if alive(r.inst) then
-            local s = sigOf(r.inst)
-            if s ~= r.sig then
-                r.sig = s
+            local s1, s2 = sigsOf(r.inst)
+            if s1 ~= r.sig then
+                r.sig = s1
                 r.changes[#r.changes + 1] = os.clock()
                 if #r.changes > 20 then table.remove(r.changes, 1) end
+            end
+            if s2 ~= r.sig2 then
+                r.sig2 = s2
+                r.changes2[#r.changes2 + 1] = os.clock()
+                if #r.changes2 > 20 then table.remove(r.changes2, 1) end
             end
             local p = posOf(r.inst)
             if p then r.pos = p end
@@ -697,7 +811,7 @@ local function verifyAction(tid, ts, cashB, timeout)
             if ni then
                 r.inst = ni
                 instToTid[ni] = tid
-                r.sig = sigOf(ni)
+                r.sig, r.sig2 = sigsOf(ni)
                 r.pos = posOf(ni) or r.pos
                 return "upgrade", ni
             end
@@ -709,6 +823,11 @@ local function verifyAction(tid, ts, cashB, timeout)
         if cashB then
             local mc = minCash(ts, os.clock())
             if mc and mc < cashB - 0.5 then return "upgrade" end
+        else
+            -- cash tidak terbaca: pakai perubahan atribut apa pun sebagai bukti (kurang ketat)
+            for i = #r.changes2, 1, -1 do
+                if r.changes2[i] >= ts - 0.3 then return "upgrade" end
+            end
         end
         task.wait(0.1)
     end
@@ -771,6 +890,109 @@ local function setSpeed(v)
     if r then pcall(function() r:FireServer("SetSpeed", v) end) end
 end
 
+-- Auto speed: SetSpeed kemungkinan bersifat toggle, jadi tidak boleh dikirim berulang.
+-- * Kalau nilai speed asli bisa dibaca dari game -> kirim hanya jika berbeda dari target.
+-- * Kalau tidak bisa dibaca -> kirim sekali, lalu hanya diulang saat match baru (wave turun jauh).
+local speedSent = (ST.speedJob == game.JobId) and ST.speedSent or nil
+local speedT = 0
+local speedSrc = nil
+local speedBad = false
+
+local function readSpeed()
+    if not speedSrc or speedBad then return nil end
+    return readSpec(speedSrc, "speed")
+end
+
+local function detectSpeed()
+    local cands = {}
+    local function nameOk(n)
+        n = string.lower(n)
+        if not string.find(n, "speed", 1, true) then return false end
+        if string.find(n, "walk", 1, true) or string.find(n, "jump", 1, true) or string.find(n, "run", 1, true) then
+            return false
+        end
+        return true
+    end
+    local function consider(node, attr, v)
+        if type(v) == "number" and v > 0 and v <= 10 then
+            local ok, spec = pcall(nodeSpec, node, attr)
+            if ok then cands[#cands + 1] = spec end
+        end
+    end
+    local roots = { workspace, RS, lp }
+    local ctrl = RS:FindFirstChild("MatchSpeedControl")
+    if ctrl then roots[#roots + 1] = ctrl end
+    for _, inst in ipairs(roots) do
+        local ok, a = pcall(function() return inst:GetAttributes() end)
+        if ok then
+            for k, v in pairs(a) do
+                if nameOk(k) then consider(inst, k, v) end
+            end
+        end
+    end
+    local n = 0
+    for _, root in ipairs({ RS, lp }) do
+        for _, d in ipairs(root:GetDescendants()) do
+            n = n + 1
+            if n % 500 == 0 then task.wait() end
+            if d:IsA("ValueBase") and nameOk(d.Name) then
+                local v = tonumber(d.Value)
+                if v then consider(d, nil, v) end
+            end
+        end
+    end
+    for _, c in ipairs(workspace:GetChildren()) do
+        if c:IsA("ValueBase") and nameOk(c.Name) then
+            local v = tonumber(c.Value)
+            if v then consider(c, nil, v) end
+        end
+    end
+    for _, spec in ipairs(cands) do
+        local v = readSpec(spec, "speed")
+        if v ~= nil then
+            speedSrc = spec
+            addLog("Sumber speed: " .. spec .. " (nilai " .. tostring(v) .. ")", "ok")
+            return true
+        end
+    end
+    addLog("Sumber speed tidak ditemukan: auto speed memakai mode sekali-kirim.", "info")
+    return false
+end
+
+local function applySpeed(reason)
+    if not cfg.speedAuto then return end
+    local target = cfg.speedValue
+    local now = readSpeed()
+    if now ~= nil then
+        if math.abs(now - target) < 0.01 then
+            speedSent = target
+            return
+        end
+    elseif speedSent == target then
+        return
+    end
+    if os.clock() - speedT < 8 then return end
+    speedT = os.clock()
+    speedSent = target
+    ST.speedSent = target
+    ST.speedJob = game.JobId
+    setSpeed(target)
+    addLog("Auto speed: x" .. tostring(target) .. " dikirim (" .. reason .. ")", "ok")
+    if now ~= nil then
+        task.delay(2.5, function()
+            local after = readSpeed()
+            if after ~= nil and math.abs(after - target) >= 0.01 then
+                speedBad = true
+                addLog("Sumber speed tidak cocok, tidak dipakai lagi (mode sekali-kirim).", "warn")
+            end
+        end)
+    end
+end
+
+-- paket default (tanpa Learn). Learn hanya untuk menimpa kalau opcode berubah.
+local DEF_SKIP = { "\u{2042}l" }
+local DEF_AGAIN = { "\u{2042}~" }
+
 local function encVal(v)
     local t = typeof(v)
     if t == "Vector3" then
@@ -803,6 +1025,7 @@ local mode = "idle" -- "record" | "idle"
 local stopReq = false
 local learnMode = nil -- "skip" | "again"
 local PB = { running = false, i = 0, peak = 0 }
+local evCount = 0
 local refresh, refreshList
 
 local function getPkt(args)
@@ -841,6 +1064,7 @@ end
 local function recordEvent(pkt, ts, kind)
     if kind == "place" then
         local name, pos = pkt[2], pkt[3]
+        addLog("Terdeteksi place " .. tostring(name) .. ", memverifikasi...", "info")
         local cashB, waveB = histAt(ts, 2), histAt(ts, 3)
         local inst = waitNewTower(pos, ts, 3.5)
         if not inst then
@@ -869,6 +1093,7 @@ local function recordEvent(pkt, ts, kind)
             return
         end
         local cashB, waveB = histAt(ts, 2), histAt(ts, 3)
+        addLog("Terdeteksi aksi pada tower #" .. tid .. ", memverifikasi...", "info")
         local res = verifyAction(tid, ts, cashB, 3.5)
         if res == "upgrade" then
             local cost = costSince(cashB, ts)
@@ -890,6 +1115,7 @@ local function recordEvent(pkt, ts, kind)
 end
 
 local function handleEvent(ev)
+    evCount = evCount + 1
     local pkt = getPkt(ev[1])
     if not pkt or type(pkt[1]) ~= "string" or isHeartbeat(pkt) then return end
     local kind = classify(pkt)
@@ -1093,7 +1319,7 @@ local function startPlay()
     refresh()
     task.spawn(function()
         local okAll, err = pcall(function()
-            if cfg.speedAuto then setSpeed(cfg.speedValue) end
+            applySpeed("play")
             while PB.running and genOk() do
                 addLog("Play macro (" .. #macro .. " langkah) | cash " .. fmt(cur.cash) .. " wave " .. tostring(cur.wave or "-"), "warn")
                 local res = runOnce()
@@ -1243,17 +1469,18 @@ refresh = function()
         W.learnSkip.Text = "Klik Skip di game..."
         W.learnSkip.BackgroundColor3 = ORANGE
     else
-        W.learnSkip.Text = cfg.skip and "Skip: OK (ulang)" or "Learn Skip"
-        W.learnSkip.BackgroundColor3 = cfg.skip and ONC or BLUE
+        W.learnSkip.Text = cfg.skip and "Skip: custom" or "Learn Skip (opsional)"
+        W.learnSkip.BackgroundColor3 = cfg.skip and ONC or OFFC
     end
     if learnMode == "again" then
         W.learnAgain.Text = "Klik Play Again..."
         W.learnAgain.BackgroundColor3 = ORANGE
     else
-        W.learnAgain.Text = cfg.again and "Again: OK (ulang)" or "Learn Again"
-        W.learnAgain.BackgroundColor3 = cfg.again and ONC or BLUE
+        W.learnAgain.Text = cfg.again and "Again: custom" or "Learn Again (opsional)"
+        W.learnAgain.BackgroundColor3 = cfg.again and ONC or OFFC
     end
     setT(W.autoPlay, cfg.autoPlay, "Auto Play: ON", "Auto Play: OFF")
+    setT(W.spdMatch, cfg.speedPerMatch, "Speed ulang tiap match: ON", "Speed ulang tiap match: OFF")
     local mt = tonumber(cfg.maxTries) or 40
     W.tries.Text = "Coba: " .. (mt == 0 and "INF" or tostring(mt))
 end
@@ -1279,6 +1506,7 @@ W.rec.MouseButton1Click:Connect(function()
         addLog("DataRemote tidak ditemukan.", "warn")
         return
     end
+    learnMode = nil
     for i = #macro, 1, -1 do macro[i] = nil end
     reg, instToTid, nextTid = {}, {}, 1
     ST.queue = {}
@@ -1311,8 +1539,9 @@ W.spdAuto.MouseButton1Click:Connect(function()
     saveCfg()
     refresh()
     if cfg.speedAuto then
-        setSpeed(cfg.speedValue)
-        addLog("Auto speed ON: x" .. tostring(cfg.speedValue), "ok")
+        speedSent = nil
+        speedT = 0
+        applySpeed("diaktifkan")
     else
         addLog("Auto speed OFF.", "warn")
     end
@@ -1322,6 +1551,10 @@ local function pickSpeed(v)
     cfg.speedValue = v
     saveCfg()
     refresh()
+    speedSent = v
+    speedT = os.clock()
+    ST.speedSent = v
+    ST.speedJob = game.JobId
     setSpeed(v)
     addLog("Speed diatur ke x" .. tostring(v) .. (cfg.speedAuto and " (auto)." or "."), "ok")
 end
@@ -1351,21 +1584,28 @@ local function startLearn(which)
     learnMode = which
     refresh()
     addLog("Klik tombol " .. (which == "skip" and "Skip Wave" or "Play Again") .. " di game sekali.", "warn")
+    task.delay(20, function()
+        if learnMode == which then
+            learnMode = nil
+            refresh()
+            addLog("Learn dibatalkan (timeout 20 detik).", "warn")
+        end
+    end)
 end
 W.learnSkip.MouseButton1Click:Connect(function() startLearn("skip") end)
 W.learnAgain.MouseButton1Click:Connect(function() startLearn("again") end)
 
 W.autoSkip.MouseButton1Click:Connect(function()
-    if not cfg.skip then addLog("Belum ada paket skip. Tekan Learn Skip dulu.", "warn") return end
     cfg.autoSkip = not cfg.autoSkip
     saveCfg()
     refresh()
+    addLog("Auto Skip Wave " .. (cfg.autoSkip and "ON" or "OFF") .. (cfg.skip and " (paket Learn)." or " (paket default)."), "ok")
 end)
 W.autoAgain.MouseButton1Click:Connect(function()
-    if not cfg.again then addLog("Belum ada paket play again. Tekan Learn Again dulu.", "warn") return end
     cfg.autoAgain = not cfg.autoAgain
     saveCfg()
     refresh()
+    addLog("Auto Play Again " .. (cfg.autoAgain and "ON" or "OFF") .. (cfg.again and " (paket Learn)." or " (paket default)."), "ok")
 end)
 
 W.save.MouseButton1Click:Connect(function() saveMacro(W.nameBox.Text) end)
@@ -1396,11 +1636,32 @@ W.autoPlay.MouseButton1Click:Connect(function()
 end)
 
 W.detCash.MouseButton1Click:Connect(function() task.spawn(runDetect, "cash") end)
+local function byNumber(kind)
+    local n = tonumber((W.numBox.Text:gsub(",", "")))
+    if not n then
+        addLog("Isi angka yang tampil di layar dulu (contoh: 565 untuk cash, 6 untuk wave).", "warn")
+        return
+    end
+    task.spawn(runDetect, kind, false, n)
+end
+W.numCash.MouseButton1Click:Connect(function() byNumber("cash") end)
+W.spdMatch.MouseButton1Click:Connect(function()
+    cfg.speedPerMatch = not cfg.speedPerMatch
+    saveCfg()
+    refresh()
+end)
+W.numWave.MouseButton1Click:Connect(function() byNumber("wave") end)
 W.detWave.MouseButton1Click:Connect(function() task.spawn(runDetect, "wave") end)
 W.cekVal.MouseButton1Click:Connect(function()
     sample()
     addLog("Cash: " .. fmt(cur.cash) .. " <- " .. tostring(cfg.cashSpec), "info")
     addLog("Wave: " .. tostring(cur.wave or "-") .. " <- " .. tostring(cfg.waveSpec), "info")
+    addLog("Speed terbaca: " .. tostring(readSpeed()) .. " <- " .. tostring(speedSrc) ..
+        " | terkirim: " .. tostring(speedSent), "info")
+    local nt = 0
+    for _ in pairs(reg) do nt = nt + 1 end
+    addLog("Event DataRemote diterima: " .. evCount .. " | listen: " .. tostring(ST.listen) ..
+        " | mode: " .. mode .. " | tower tercatat: " .. nt .. " | Troops: " .. tostring(troops ~= nil), "info")
     addLog("Remote: " .. (ST.remote and ST.remote:GetFullName() or "belum ada") ..
         " | Hook: " .. (env.__TTD_HOOKED and "OK" or "belum"), "info")
 end)
@@ -1443,6 +1704,14 @@ W.resetCfg.MouseButton1Click:Connect(function()
     addLog("Config direset (daftar macro tetap).", "warn")
 end)
 
+W.resetPk.MouseButton1Click:Connect(function()
+    cfg.skip = nil
+    cfg.again = nil
+    saveCfg()
+    refresh()
+    addLog("Skip & Again kembali memakai paket default.", "ok")
+end)
+
 W.copy.MouseButton1Click:Connect(function()
     local fn = setclipboard or toclipboard
     if fn then
@@ -1468,15 +1737,33 @@ end)
 ------------------------------------------------------------
 -- LOOP LATAR
 ------------------------------------------------------------
--- sampler cash/wave + tower
+-- sampler cash/wave + tower (+ cari ulang otomatis kalau nilai tidak terbaca)
 task.spawn(function()
     local tick = 0
+    local nilSec = { cash = 0, wave = 0 }
+    local lastDet = { cash = 0, wave = 0 }
+    local detecting = false
     while genOk() and gui.Parent do
         tick = tick + 1
         pcall(ensureTroops)
         if tick % 20 == 0 and (not ST.remote or not ST.remote.Parent) then pcall(findRemote) end
         pcall(sample)
         if tick % 2 == 0 then pcall(updateSigs) end
+        if tick % 10 == 0 then
+            for _, kind in ipairs({ "cash", "wave" }) do
+                local spec = (kind == "cash") and cfg.cashSpec or cfg.waveSpec
+                local val = (kind == "cash") and cur.cash or cur.wave
+                if spec ~= nil and val ~= nil then nilSec[kind] = 0 else nilSec[kind] = nilSec[kind] + 1 end
+                if (spec == nil or nilSec[kind] >= 8) and not detecting and os.clock() - lastDet[kind] > 20 then
+                    lastDet[kind] = os.clock()
+                    detecting = true
+                    task.spawn(function()
+                        pcall(runDetect, kind, true)
+                        detecting = false
+                    end)
+                end
+            end
+        end
         task.wait(0.1)
     end
 end)
@@ -1497,28 +1784,34 @@ task.spawn(function()
     end
 end)
 
--- auto skip / again / speed
+-- auto skip / again (paket default, tanpa Learn) + deteksi match baru (ketat) untuk speed
 task.spawn(function()
-    local tSkip, tAgain, tSpeed = 0, 0, 0
-    local lastWave
+    local tSkip, tAgain = 0, 0
+    local peakWave, lastMatchT = 0, 0
     while genOk() and gui.Parent do
         task.wait(0.5)
-        tSkip, tAgain, tSpeed = tSkip + 0.5, tAgain + 0.5, tSpeed + 0.5
-        if cur.wave ~= lastWave then
-            lastWave = cur.wave
-            tSpeed = 99
-        end
-        if cfg.autoSkip and cfg.skip and tSkip >= 2 and ST.remote then
+        tSkip, tAgain = tSkip + 0.5, tAgain + 0.5
+        if cfg.autoSkip and tSkip >= 2 and ST.remote then
             tSkip = 0
-            pcall(fire, cfg.skip)
+            pcall(fire, cfg.skip or DEF_SKIP)
         end
-        if cfg.autoAgain and cfg.again and tAgain >= 4 and ST.remote then
+        if cfg.autoAgain and tAgain >= 4 and ST.remote then
             tAgain = 0
-            pcall(fire, cfg.again)
+            pcall(fire, cfg.again or DEF_AGAIN)
         end
-        if cfg.speedAuto and tSpeed >= 10 then
-            tSpeed = 0
-            setSpeed(cfg.speedValue)
+        local w = cur.wave
+        if w then
+            if w > peakWave then peakWave = w end
+            -- match baru: wave sebelumnya >= 3, sekarang turun >= 2 dan kembali <= 2, jeda >= 45 dtk
+            if peakWave >= 3 and peakWave - w >= 2 and w <= 2 and os.clock() - lastMatchT > 45 then
+                lastMatchT = os.clock()
+                peakWave = w
+                if cfg.speedAuto and cfg.speedPerMatch then
+                    speedSent = nil
+                    addLog("Match baru terdeteksi, speed diterapkan sekali.", "info")
+                    task.delay(4, function() applySpeed("match baru") end)
+                end
+            end
         end
     end
 end)
@@ -1541,9 +1834,12 @@ if cfg.selected ~= "" then loadMacro(cfg.selected, true) end
 
 task.spawn(function()
     task.wait(1)
-    if not cfg.cashSpec then runDetect("cash", true) end
-    if not cfg.waveSpec then runDetect("wave", true) end
-    if not cfg.cashSpec then addLog("Cash belum ketemu otomatis. Atur di Setelan.", "warn") end
+    if not cfg.cashSpec then addLog("Cash belum diset, mencari otomatis... (atau pakai 'Cari sbg Cash' di Setelan)", "warn") end
+    pcall(detectSpeed)
+    if cfg.speedAuto then
+        task.wait(2)
+        applySpeed("startup")
+    end
 
     if cfg.autoPlay and cfg.selected ~= "" and #macro > 0 then
         addLog("Auto Play: menunggu match siap...", "warn")
