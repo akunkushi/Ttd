@@ -35,8 +35,10 @@ ST.queue = {}
 ST.listen = false
 if ST.opsJob ~= game.JobId then
     ST.ops = {}
+    ST.calAt = {}
     ST.opsJob = game.JobId
 end
+ST.calAt = ST.calAt or {}
 local function genOk() return ST.gen == GEN end
 
 if env.__TTD_GUI then pcall(function() env.__TTD_GUI:Destroy() end) end
@@ -87,6 +89,9 @@ end
 local DEF = {
     speedAuto = false, speedValue = 2, autoPlay = false, selected = "",
     loop = false, autoSkip = false, autoAgain = false, speedPerMatch = true, matchGate = true,
+    win = 0, lose = 0,
+    winWords = "victory,you win,you won,mission complete,stage clear,level complete,game won",
+    loseWords = "defeat,you lose,you lost,game over,mission failed,game lost",
     maxTries = 40, minimized = false, macros = {},
 }
 local cfg = {}
@@ -267,8 +272,16 @@ W.autoSkip = btn("Auto Skip: OFF", XS[1], 72, 78, 30, OFFC, tabFrames[1])
 W.learnSkip = btn("Learn Skip", XS[2], 72, 78, 30, BLUE, tabFrames[1])
 W.autoAgain = btn("Auto Again: OFF", XS[3], 72, 78, 30, OFFC, tabFrames[1])
 W.learnAgain = btn("Learn Again", XS[4], 72, 78, 30, BLUE, tabFrames[1])
+W.stats = new("TextLabel", {
+    Size = UDim2.fromOffset(200, 28), Position = UDim2.fromOffset(4, 106),
+    BackgroundColor3 = Color3.fromRGB(34, 34, 44), BorderSizePixel = 0,
+    Text = "Win: 0 | Lose: 0", TextColor3 = Color3.fromRGB(120, 220, 140),
+    Font = Enum.Font.GothamBold, TextSize = 13,
+}, tabFrames[1])
+new("UICorner", { CornerRadius = UDim.new(0, 5) }, W.stats)
+W.clearStats = btn("Clear Status", 208, 106, 120, 28, RED, tabFrames[1])
 new("TextLabel", {
-    Size = UDim2.new(1, -8, 0, 60), Position = UDim2.fromOffset(4, 106),
+    Size = UDim2.new(1, -8, 0, 60), Position = UDim2.fromOffset(4, 142),
     BackgroundTransparency = 1, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
     TextYAlignment = Enum.TextYAlignment.Top, TextColor3 = Color3.fromRGB(160, 160, 175),
     Font = Enum.Font.Gotham, TextSize = 10,
@@ -307,6 +320,10 @@ W.numCash = btn("Cari sbg Cash", 128, 140, 98, 28, BLUE, tabFrames[3])
 W.numWave = btn("Cari sbg Wave", 230, 140, 98, 28, BLUE, tabFrames[3])
 W.spdMatch = btn("Speed ulang tiap match: ON", 4, 174, 324, 28, ONC, tabFrames[3])
 W.gate = btn("Deteksi lobby/match: AUTO", 4, 208, 324, 28, ONC, tabFrames[3])
+W.winBox = box("kata WIN di layar hasil (pisah koma)", 4, 242, 246, 28, tabFrames[3])
+W.winSet = btn("Set Win", 254, 242, 74, 28, ONC, tabFrames[3])
+W.loseBox = box("kata LOSE di layar hasil (pisah koma)", 4, 276, 246, 28, tabFrames[3])
+W.loseSet = btn("Set Lose", 254, 276, 74, 28, ONC, tabFrames[3])
 
 -- Log
 W.copy = btn("Copy Log", 4, 2, 78, 26, ONC, tabFrames[4])
@@ -738,6 +755,132 @@ local function runDetect(kind, quiet, target)
 end
 
 ------------------------------------------------------------
+-- WIN / LOSE (deteksi layar hasil: teks Victory/Defeat dst. yang BARU muncul)
+------------------------------------------------------------
+local function parseWords(str)
+    local t = {}
+    for w in string.gmatch(string.lower(str or ""), "[^,]+") do
+        w = (w:gsub("^%s+", ""):gsub("%s+$", ""))
+        if w ~= "" then t[#t + 1] = w end
+    end
+    return t
+end
+local winWords = parseWords(cfg.winWords)
+local loseWords = parseWords(cfg.loseWords)
+local END_NAMES = { "victory", "defeat", "gameover", "game_over", "youwin", "youlose", "endscreen", "matchend", "result" }
+
+local function classifyEnd(txt)
+    local t = (txt or ""):gsub("<[^>]+>", "")
+    t = string.lower(t)
+    if t == "" then return nil end
+    for _, w in ipairs(loseWords) do
+        if string.find(t, w, 1, true) then return "lose" end
+    end
+    for _, w in ipairs(winWords) do
+        if string.find(t, w, 1, true) then return "win" end
+    end
+    return nil
+end
+
+local endCands = {}
+local endScanDone = false
+local endScanning = false
+
+local function addEndCand(d)
+    if endCands[d] then return end
+    local n = 0
+    for _ in pairs(endCands) do n = n + 1 end
+    if n >= 60 then return end
+    endCands[d] = { kind = nil }
+end
+
+local function scanEndLabels()
+    local pg = lp:FindFirstChild("PlayerGui")
+    if not pg then return end
+    local m = 0
+    for _, d in ipairs(pg:GetDescendants()) do
+        m = m + 1
+        if m % 400 == 0 then task.wait() end
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and not d:IsDescendantOf(gui) then
+            if classifyEnd(d.Text) ~= nil or nameMatch(d.Name, END_NAMES) then addEndCand(d) end
+        end
+    end
+    endScanDone = true
+end
+
+local function ctxActive()
+    return (not cfg.matchGate) or inMatch or (os.clock() - lastMatchT < 180)
+end
+
+do
+    local pg = lp:FindFirstChild("PlayerGui")
+    if pg then
+        pg.DescendantAdded:Connect(function(d)
+            if not ctxActive() then return end
+            if (d:IsA("TextLabel") or d:IsA("TextButton")) and not d:IsDescendantOf(gui) then
+                if classifyEnd(d.Text) ~= nil or nameMatch(d.Name, END_NAMES) then addEndCand(d) end
+            end
+        end)
+    end
+end
+
+local function addResult(kind, node)
+    if kind == "win" then
+        cfg.win = (cfg.win or 0) + 1
+    else
+        cfg.lose = (cfg.lose or 0) + 1
+    end
+    saveCfg()
+    local txt = tostring(node.Text):gsub("<[^>]+>", "")
+    if #txt > 40 then txt = txt:sub(1, 40) end
+    addLog(string.format("[HASIL] %s | Win %d - Lose %d | label '%s' teks '%s'",
+        kind == "win" and "WIN" or "LOSE", cfg.win or 0, cfg.lose or 0, node.Name, txt), "ok")
+end
+
+task.spawn(function()
+    local lastScan = 0
+    local primed = false
+    local lastResultT = -1e9
+    while genOk() and gui.Parent do
+        task.wait(0.25)
+        if ctxActive() then
+            if os.clock() - lastScan >= 5 and not endScanning then
+                lastScan = os.clock()
+                endScanning = true
+                task.spawn(function()
+                    pcall(scanEndLabels)
+                    endScanning = false
+                end)
+            end
+            local first = false
+            if endScanDone and not primed then
+                primed = true
+                first = true -- baseline: layar hasil yang sudah tampil saat ini tidak dihitung
+            end
+            for node, st in pairs(endCands) do
+                if not node.Parent then
+                    endCands[node] = nil
+                else
+                    local okc, now = pcall(function()
+                        local kind = classifyEnd(node.Text)
+                        if kind and softVisible(node) then return kind end
+                        return nil
+                    end)
+                    if not okc then now = nil end
+                    if now and st.kind ~= now and not first and primed then
+                        if os.clock() - lastResultT > 15 then
+                            lastResultT = os.clock()
+                            addResult(now, node)
+                        end
+                    end
+                    st.kind = now
+                end
+            end
+        end
+    end
+end)
+
+------------------------------------------------------------
 -- TOWER TRACKING
 ------------------------------------------------------------
 local troops, troopsConn
@@ -1081,6 +1224,7 @@ end
 -- STATE MACRO
 ------------------------------------------------------------
 local macro = {}
+local macroJob = nil
 local mode = "idle" -- "record" | "idle"
 local stopReq = false
 local learnMode = nil -- "skip" | "again"
@@ -1174,6 +1318,62 @@ local function recordEvent(pkt, ts, kind)
     end
 end
 
+-- Kalibrasi opcode: saat playback, aksi MANUAL kamu (place/upgrade/sell) dipakai untuk
+-- mempelajari opcode sesi/server ini (opcode upgrade/sell bisa berbeda antar sesi).
+local function calibrateEvent(pkt, ts, kind)
+    local op = pkt[1]
+    if kind == "place" then
+        local inst = waitNewTower(pkt[3], ts, 3.5, true)
+        if inst then
+            ST.ops.place = op
+            ST.calAt.place = os.clock()
+            addLog("[KALIBRASI] opcode place dipelajari dari aksi manual kamu.", "ok")
+        end
+        return
+    end
+    local inst = pkt[2]
+    local cashB = histAt(ts, 2)
+    local sig0 = (sigsOf(inst))
+    local pos0 = posOf(inst)
+    local tid = instToTid[inst]
+    local res, newInst
+    local t0 = os.clock()
+    while os.clock() - t0 < 3.5 do
+        if not alive(inst) then
+            local ni = pos0 and waitNewTower(pos0, ts, 1.0, true)
+            if ni then
+                res, newInst = "upgrade", ni
+            else
+                res = "sell"
+            end
+            break
+        end
+        local s1 = (sigsOf(inst))
+        if s1 ~= sig0 then
+            res = "upgrade"
+            break
+        end
+        if cashB then
+            local mc = minCash(ts, os.clock())
+            if mc and mc < cashB - 0.5 then
+                res = "upgrade"
+                break
+            end
+        end
+        task.wait(0.1)
+    end
+    if newInst and tid and reg[tid] then
+        reg[tid].inst = newInst
+        instToTid[newInst] = tid
+        reg[tid].pos = posOf(newInst) or reg[tid].pos
+    end
+    if res then
+        ST.ops[res] = op
+        ST.calAt[res] = os.clock()
+        addLog("[KALIBRASI] opcode " .. res .. " sesi ini dipelajari dari aksi manual kamu.", "ok")
+    end
+end
+
 local function handleEvent(ev)
     evCount = evCount + 1
     local pkt = getPkt(ev[1])
@@ -1203,6 +1403,8 @@ local function handleEvent(ev)
     end
     if mode == "record" then
         recordEvent(pkt, ev[2], kind)
+    elseif PB.running and (kind == "place" or kind == "target") then
+        task.spawn(calibrateEvent, pkt, ev[2], kind)
     end
 end
 
@@ -1228,6 +1430,12 @@ end)
 -- PLAYBACK
 ------------------------------------------------------------
 local function opFor(st) return ST.ops[st.type] or st.op end
+
+local function hex(str)
+    local t = {}
+    for i = 1, #str do t[#t + 1] = string.format("%02X", string.byte(str, i)) end
+    return table.concat(t, " ")
+end
 
 local function waitConditions(st)
     local lastLog = 0
@@ -1318,6 +1526,9 @@ local function attemptStep(st)
         end
         addLog(string.format("[DIAG] upgrade #%d gagal: cash %s (rekaman butuh %s), wave %s, level '%s', tower hidup %s",
             st.tid, fmt(cur.cash), fmt(st.cash), tostring(cur.wave or "-"), tostring(r.sig), tostring(alive(r.inst))), "info")
+        local o = opFor(st)
+        addLog(string.format("[DIAG] op dipakai=%s | op rekaman=%s | opcode dari sesi ini=%s | macro direkam di server sama=%s",
+            hex(o), hex(tostring(st.op)), tostring(ST.ops[st.type] ~= nil), tostring(macroJob == game.JobId)), "info")
         return false, "tidak ada perubahan"
     else
         if res == "sell" then
@@ -1333,6 +1544,7 @@ end
 
 local function execStep(st)
     local tries = 0
+    local opFails = 0
     local maxT = tonumber(cfg.maxTries) or 40
     while PB.running and genOk() do
         local ok, a, b = pcall(attemptStep, st)
@@ -1344,6 +1556,28 @@ local function execStep(st)
         end
         if res == true or res == "skip" then return true end
         if res == "stop" then return false end
+        -- gagal berulang padahal cash cukup: kemungkinan opcode sesi ini berbeda -> minta aksi manual
+        if cur.cash == nil or cur.cash >= (st.cash or 0) then
+            opFails = opFails + 1
+            if opFails >= 3 then
+                opFails = 0
+                local before = ST.calAt[st.type] or 0
+                local what = (st.type == "place") and "place tower" or ((st.type == "upgrade") and "upgrade tower" or "jual (sell) tower")
+                addLog("[KALIBRASI] step " .. PB.i .. " " .. st.type .. " gagal 3x padahal cash & wave cukup. " ..
+                    "Kemungkinan opcode berubah di sesi ini. Lakukan 1x " .. what ..
+                    " MANUAL (tower mana pun); skrip belajar lalu lanjut otomatis. (Menunggu 90 dtk)", "warn")
+                local t1 = os.clock()
+                while PB.running and genOk() and (ST.calAt[st.type] or 0) <= before and os.clock() - t1 < 90 do
+                    task.wait(0.5)
+                end
+                if not PB.running then return false end
+                if (ST.calAt[st.type] or 0) > before then
+                    addLog("[KALIBRASI] selesai, mencoba lagi dengan opcode sesi ini.", "ok")
+                else
+                    addLog("[KALIBRASI] tidak ada aksi manual dalam 90 detik, mencoba lagi.", "warn")
+                end
+            end
+        end
         -- kegagalan karena cash kurang tidak dihitung ke batas percobaan
         local cost = st.cash or 0
         if cost <= 0 or cur.cash == nil or cur.cash >= cost * 1.5 then
@@ -1421,6 +1655,9 @@ local function startPlay()
     refresh()
     task.spawn(function()
         local okAll, err = pcall(function()
+            if macroJob ~= nil and macroJob ~= game.JobId and not ST.ops.upgrade then
+                addLog("Macro ini direkam di server/sesi lain: opcode upgrade/sell bisa berbeda. Jika upgrade/sell gagal, skrip meminta 1x aksi manual untuk kalibrasi.", "warn")
+            end
             while PB.running and genOk() do
                 if cfg.matchGate and not inMatch then
                     addLog("Belum dalam match. Menunggu match dimulai...", "warn")
@@ -1499,6 +1736,7 @@ local function loadMacro(name, quiet)
     end
     for i = #macro, 1, -1 do macro[i] = nil end
     for i, st in ipairs(data.steps) do macro[i] = st end
+    macroJob = data.job
     cfg.selected = name
     selName = name
     saveCfg()
@@ -1556,7 +1794,7 @@ local function setT(b, on, tOn, tOff)
 end
 
 refresh = function()
-    ST.listen = (mode == "record") or (learnMode ~= nil)
+    ST.listen = (mode == "record") or (learnMode ~= nil) or PB.running
     if mode == "record" then
         W.rec.Text = "Stop Rec (" .. #macro .. ")"
         W.rec.BackgroundColor3 = RED
@@ -1617,6 +1855,7 @@ W.rec.MouseButton1Click:Connect(function()
     end
     learnMode = nil
     for i = #macro, 1, -1 do macro[i] = nil end
+    macroJob = game.JobId
     reg, instToTid, nextTid = {}, {}, 1
     ST.queue = {}
     stopReq = false
@@ -1775,6 +2014,13 @@ W.cekVal.MouseButton1Click:Connect(function()
     local sg = matchSignals()
     addLog(string.format("Sinyal match: wave=%s label_tersembunyi=%s tower_di_Troops=%d cash=%s",
         tostring(sg.wave), tostring(sg.hidden), sg.troops, tostring(sg.cash)), "info")
+    local nc, vis = 0, {}
+    for node, stt in pairs(endCands) do
+        nc = nc + 1
+        if stt.kind then vis[#vis + 1] = stt.kind .. ":" .. node.Name end
+    end
+    addLog("Layar hasil: kandidat=" .. nc .. " terlihat=[" .. table.concat(vis, ",") ..
+        "] | Win " .. (cfg.win or 0) .. " Lose " .. (cfg.lose or 0), "info")
     addLog("Speed terbaca: " .. tostring(readSpeed()) .. " <- " .. tostring(speedSrc) ..
         " | terkirim: " .. tostring(speedSent), "info")
     local nt = 0
@@ -1829,6 +2075,26 @@ W.resetPk.MouseButton1Click:Connect(function()
     saveCfg()
     refresh()
     addLog("Skip & Again kembali memakai paket default.", "ok")
+end)
+
+W.clearStats.MouseButton1Click:Connect(function()
+    cfg.win = 0
+    cfg.lose = 0
+    saveCfg()
+    W.stats.Text = "Win: 0 | Lose: 0"
+    addLog("Status direset: Win 0 | Lose 0.", "warn")
+end)
+W.winSet.MouseButton1Click:Connect(function()
+    cfg.winWords = W.winBox.Text
+    winWords = parseWords(cfg.winWords)
+    saveCfg()
+    addLog("Kata WIN diset (" .. #winWords .. " kata).", "ok")
+end)
+W.loseSet.MouseButton1Click:Connect(function()
+    cfg.loseWords = W.loseBox.Text
+    loseWords = parseWords(cfg.loseWords)
+    saveCfg()
+    addLog("Kata LOSE diset (" .. #loseWords .. " kata).", "ok")
 end)
 
 W.copy.MouseButton1Click:Connect(function()
@@ -1944,6 +2210,10 @@ task.spawn(function()
         else
             status1.Text = string.format("Cash: %s | Wave: %s | %s", fmt(cur.cash), tostring(cur.wave or "-"), info)
         end
+        W.stats.Text = string.format("Win: %d | Lose: %d", cfg.win or 0, cfg.lose or 0)
+        if cfg.minimized then
+            title.Text = string.format("  TTD W:%d L:%d", cfg.win or 0, cfg.lose or 0)
+        end
         task.wait(0.3)
     end
 end)
@@ -1989,6 +2259,8 @@ end)
 ------------------------------------------------------------
 W.cashBox.Text = cfg.cashSpec or ""
 W.waveBox.Text = cfg.waveSpec or ""
+W.winBox.Text = cfg.winWords or ""
+W.loseBox.Text = cfg.loseWords or ""
 refreshList()
 refresh()
 
