@@ -545,6 +545,24 @@ local function histAt(ts, idx)
     return nil
 end
 
+-- Total penurunan cash antar sampel berurutan di jendela [t0, t1].
+-- Income hanya menaikkan cash, jadi penurunan = uang yang dibelanjakan (tidak tertutup income).
+local function spentBetween(t0, t1)
+    local total, prev = 0, nil
+    for i = 1, #hist do
+        local h = hist[i]
+        if h[2] then
+            if h[1] < t0 - 0.25 then
+                prev = h[2]
+            elseif h[1] <= t1 then
+                if prev and h[2] < prev then total = total + (prev - h[2]) end
+                prev = h[2]
+            end
+        end
+    end
+    return total
+end
+
 local function minCash(t0, t1)
     local m
     for i = #hist, 1, -1 do
@@ -949,6 +967,36 @@ local function regTower(tid, inst, pos)
     instToTid[inst] = tid
 end
 
+-- Kalau upgrade mengganti model tower (instance lama hilang, instance baru muncul di posisi
+-- yang sama), pelacakan dilanjutkan dengan tid yang sama.
+local function trackReplacements()
+    for tid, r in pairs(reg) do
+        if not r.gone and not alive(r.inst) then
+            if not r.deadT then r.deadT = os.clock() end
+            if os.clock() - r.deadT <= 1.6 then
+                for _, a in ipairs(adds) do
+                    if not a.claimed and alive(a.inst) and a.t >= r.deadT - 1.0 then
+                        local p = posOf(a.inst)
+                        if p and dxz(p, r.pos) <= 8 then
+                            a.claimed = true
+                            r.inst = a.inst
+                            instToTid[a.inst] = tid
+                            r.sig, r.sig2 = sigsOf(a.inst)
+                            r.pos = p
+                            r.replacedAt = os.clock()
+                            r.deadT = nil
+                            addLog("[INFO] model tower #" .. tid .. " berganti (upgrade), pelacakan dilanjutkan", "info")
+                            break
+                        end
+                    end
+                end
+            else
+                r.gone = true
+            end
+        end
+    end
+end
+
 local function updateSigs()
     for _, r in pairs(reg) do
         if alive(r.inst) then
@@ -967,6 +1015,7 @@ local function updateSigs()
             if p then r.pos = p end
         end
     end
+    trackReplacements()
 end
 
 -- tunggu tower baru dekat "pos"; strict=true -> tanpa fallback
@@ -1014,16 +1063,22 @@ local function verifyAction(tid, ts, cashB, timeout, minDrop)
                 instToTid[ni] = tid
                 r.sig, r.sig2 = sigsOf(ni)
                 r.pos = posOf(ni) or r.pos
+                r.replacedAt = os.clock()
                 return "upgrade", ni
             end
+            -- pelacak mungkin sudah memasangkan model pengganti lebih dulu
+            if alive(r.inst) and r.replacedAt and r.replacedAt >= ts - 0.5 then
+                return "upgrade", r.inst
+            end
+            r.gone = true
             return "sell"
         end
         for i = #r.changes, 1, -1 do
             if r.changes[i] >= ts - 0.3 then return "upgrade" end
         end
-        if cashB then
-            local mc = minCash(ts, os.clock())
-            if mc and mc < cashB - (minDrop or 0.5) then return "upgrade" end
+        if cur.cash ~= nil then
+            -- uang terpakai (income tidak bisa menutupinya)
+            if spentBetween(ts, os.clock()) >= (minDrop or 0.5) then return "upgrade" end
         else
             -- cash tidak terbaca: pakai perubahan atribut apa pun sebagai bukti (kurang ketat)
             for i = #r.changes2, 1, -1 do
@@ -1256,10 +1311,7 @@ end
 local function costSince(cashB, ts)
     local rem = ts + 0.9 - os.clock()
     if rem > 0 then task.wait(rem) end
-    if not cashB then return 0 end
-    local mc = minCash(ts, ts + 0.9)
-    if not mc then return 0 end
-    return math.max(0, cashB - mc)
+    return spentBetween(ts, ts + 0.9)
 end
 
 ------------------------------------------------------------
@@ -1312,8 +1364,9 @@ local function recordEvent(pkt, ts, kind)
             addLog(string.format("[REC #%d] sell tower #%d wave %s | cash %s",
                 #macro, tid, tostring(waveB or "-"), fmt(cur.cash)), "ok")
         else
-            addLog(string.format("[GAGAL] aksi pada tower #%d tidak terverifikasi (cash tidak turun / level tidak berubah / "
-                .. "tower tidak hilang) -> tidak dicatat | cash %s", tid, fmt(cur.cash)), "warn")
+            addLog(string.format("[GAGAL] aksi pada tower #%d tidak terverifikasi (cash terpakai %s, level berubah tidak, "
+                .. "tower tidak hilang) -> tidak dicatat | cash %s",
+                tid, fmt(spentBetween(ts, os.clock())), fmt(cur.cash)), "warn")
         end
     end
 end
@@ -1431,6 +1484,48 @@ end)
 ------------------------------------------------------------
 local function opFor(st) return ST.ops[st.type] or st.op end
 
+local placeOf = {}   -- tid -> langkah place (nama & posisi rekaman)
+local tryCount = {}  -- langkah -> jumlah percobaan
+
+-- Cari ulang referensi tower dari nama + posisi rekaman (kalau referensi lama salah/basi).
+local function resolveTower(tid, force)
+    local r = reg[tid]
+    local ps = placeOf[tid]
+    if not r then return nil end
+    if alive(r.inst) and not force then return r end
+    local folder = workspace:FindFirstChild("Troops")
+    if not folder then return r end
+    local want = r.pos or (ps and Vector3.new(ps.pos[1], ps.pos[2], ps.pos[3]))
+    if not want then return r end
+    local best, bd
+    for pass = 1, 2 do
+        for _, c in ipairs(folder:GetChildren()) do
+            local nameOk = (pass == 2) or (ps ~= nil and c.Name == ps.name)
+            if nameOk and alive(c) then
+                local owner = instToTid[c]
+                if owner == nil or owner == tid then
+                    local p = posOf(c)
+                    if p then
+                        local d = dxz(p, want)
+                        local lim = (pass == 1) and 10 or 6
+                        if d <= lim and (bd == nil or d < bd) then best, bd = c, d end
+                    end
+                end
+            end
+        end
+        if best then break end
+    end
+    if best and best ~= r.inst then
+        addLog(string.format("[INFO] referensi tower #%d diperbarui (nama %s, jarak %.1f)",
+            tid, tostring(best.Name), bd), "info")
+        r.inst = best
+        instToTid[best] = tid
+        r.sig, r.sig2 = sigsOf(best)
+        r.pos = posOf(best) or r.pos
+    end
+    return r
+end
+
 local function hex(str)
     local t = {}
     for i = 1, #str do t[#t + 1] = string.format("%02X", string.byte(str, i)) end
@@ -1440,6 +1535,7 @@ end
 local function waitConditions(st)
     local lastLog = 0
     local lobbyStart = nil
+    local tStart, waited = os.clock(), false
     while PB.running and genOk() do
         if cfg.matchGate and not inMatch then
             lobbyStart = lobbyStart or os.clock()
@@ -1447,13 +1543,24 @@ local function waitConditions(st)
             task.wait(0.2)
         else
             lobbyStart = nil
+            if cur.wave ~= PB.lastWave then
+                PB.lastWave = cur.wave
+                PB.waveT = os.clock()
+            end
             if cur.wave and cur.wave > PB.peak then PB.peak = cur.wave end
             if cur.wave and PB.peak >= 3 and PB.peak - cur.wave >= 2 then return "reset" end
             local needWave = (st.wave or 0) > 0 and cur.wave ~= nil
             local needCash = st.type ~= "sell" and (st.cash or 0) > 0 and cur.cash ~= nil
             local okW = (not needWave) or cur.wave >= st.wave
             local okC = (not needCash) or cur.cash >= st.cash
-            if okW and okC then return true end
+            if okW and okC then
+                if waited and os.clock() - tStart >= 1 then
+                    addLog(string.format("[LANJUT] step %d %s: syarat terpenuhi setelah %.0f dtk (cash %s, wave %s) -> langsung dijalankan",
+                        PB.i, st.type, os.clock() - tStart, fmt(cur.cash), tostring(cur.wave or "-")), "ok")
+                end
+                return true
+            end
+            waited = true
             if os.clock() - lastLog > 3 then
                 lastLog = os.clock()
                 local msg = "[TUNGGU] step " .. PB.i .. " " .. st.type
@@ -1493,6 +1600,11 @@ local function attemptStep(st)
         return true
     end
     local r = reg[st.tid]
+    if r and not alive(r.inst) and not r.gone then
+        local t1 = os.clock()
+        while not alive(r.inst) and not r.gone and os.clock() - t1 < 2 do task.wait(0.1) end
+    end
+    if r and not alive(r.inst) then r = resolveTower(st.tid, true) or r end
     if not r or not alive(r.inst) then
         addLog("[SKIP] step " .. PB.i .. " " .. st.type .. ": tower #" .. st.tid .. " sudah tidak ada", "warn")
         return "skip"
@@ -1504,10 +1616,27 @@ local function attemptStep(st)
         addLog("[SKIP] step " .. PB.i .. " " .. st.type .. ": tower #" .. st.tid .. " sudah tidak ada", "warn")
         return "skip"
     end
+    -- percobaan ke-N: dari percobaan ke-2 cari ulang tower dari nama+posisi rekaman
+    local nTry = (tryCount[st] or 0) + 1
+    tryCount[st] = nTry
+    local ps = placeOf[st.tid]
+    if nTry >= 2 or (ps and r.inst.Name ~= ps.name) then
+        r = resolveTower(st.tid, true) or r
+    end
+    -- jeda sesaat setelah wave berganti (server sering menolak aksi tepat di pergantian wave)
+    local gw = 1.2 - (os.clock() - (PB.waveT or 0))
+    if gw > 0 then task.wait(gw) end
+    if not alive(r.inst) then return false, "tower hilang sesaat" end
+    -- opcode: pakai opcode sesi ini; percobaan genap mencoba opcode lain (rekaman) bila berbeda
+    local op = opFor(st)
+    local learned = ST.ops[st.type]
+    if nTry % 2 == 0 and learned and st.op and learned ~= st.op then
+        op = (op == st.op) and learned or st.op
+    end
     fireGap()
     local t0 = os.clock()
     local cashB = cur.cash
-    fire({ opFor(st), r.inst })
+    fire({ op, r.inst })
     local minDrop = 0.5
     if st.type == "upgrade" and (st.cash or 0) > 0 then minDrop = math.max(0.5, st.cash * 0.5) end
     local res = verifyAction(st.tid, t0, cashB, 3, minDrop)
@@ -1526,9 +1655,19 @@ local function attemptStep(st)
         end
         addLog(string.format("[DIAG] upgrade #%d gagal: cash %s (rekaman butuh %s), wave %s, level '%s', tower hidup %s",
             st.tid, fmt(cur.cash), fmt(st.cash), tostring(cur.wave or "-"), tostring(r.sig), tostring(alive(r.inst))), "info")
-        local o = opFor(st)
+        addLog(string.format("[DIAG] cash terpakai sejak upgrade dikirim: %s (syarat >= %s)",
+            fmt(spentBetween(t0, os.clock())), fmt(minDrop)), "info")
+        local o = op
         addLog(string.format("[DIAG] op dipakai=%s | op rekaman=%s | opcode dari sesi ini=%s | macro direkam di server sama=%s",
             hex(o), hex(tostring(st.op)), tostring(ST.ops[st.type] ~= nil), tostring(macroJob == game.JobId)), "info")
+        local at = {}
+        pcall(function()
+            for k, v in pairs(r.inst:GetAttributes()) do
+                if #at < 12 then at[#at + 1] = k .. "=" .. tostring(v) end
+            end
+        end)
+        addLog(string.format("[DIAG] tower #%d (%s) percobaan ke-%d | atribut: %s",
+            st.tid, tostring(r.inst.Name), nTry, table.concat(at, ", ")), "info")
         return false, "tidak ada perubahan"
     else
         if res == "sell" then
@@ -1606,6 +1745,10 @@ end
 
 local function runOnce()
     reg, instToTid = {}, {}
+    placeOf, tryCount = {}, {}
+    for _, m in ipairs(macro) do
+        if m.type == "place" then placeOf[m.tid] = m end
+    end
     PB.peak = cur.wave or 0
     for i, st in ipairs(macro) do
         if not PB.running or not genOk() then return "stopped" end
