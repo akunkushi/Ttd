@@ -546,7 +546,9 @@ local matchId = 0
 local lobbySince = os.clock()
 local lastMatchT = -1e9
 
-local function guiVisible(node)
+-- Visibilitas "lunak": hanya cek Visible/Enabled ancestor (tanpa geometri layar,
+-- karena ukuran viewport bisa keliru di emulator / layar yang diputar).
+local function softVisible(node)
     local c = node
     while c and c ~= game do
         if c:IsA("GuiObject") then
@@ -555,13 +557,6 @@ local function guiVisible(node)
             if not c.Enabled then return false end
         end
         c = c.Parent
-    end
-    if node:IsA("GuiObject") then
-        local ap, sz = node.AbsolutePosition, node.AbsoluteSize
-        if sz.X <= 0 or sz.Y <= 0 then return false end
-        local cam = workspace.CurrentCamera
-        local v = cam and cam.ViewportSize
-        if v and (ap.X + sz.X < 0 or ap.Y + sz.Y < 0 or ap.X > v.X or ap.Y > v.Y) then return false end
     end
     return true
 end
@@ -573,20 +568,29 @@ local function specNode(spec)
     return getNode(p), a
 end
 
+local function matchSignals()
+    local sig = { wave = nil, cash = nil, hidden = false, troops = 0 }
+    if cfg.waveSpec then sig.wave = readSpec(cfg.waveSpec, "wave") end
+    if cfg.cashSpec then sig.cash = readSpec(cfg.cashSpec, "cash") end
+    if cfg.waveSpec then
+        local node, a = specNode(cfg.waveSpec)
+        if node and not a and node:IsA("GuiObject") then
+            sig.hidden = not softVisible(node)
+        end
+    end
+    local t = workspace:FindFirstChild("Troops")
+    if t then sig.troops = #t:GetChildren() end
+    return sig
+end
+
+-- dalam match jika: ada tower di Troops, ATAU wave terbaca >= 1 dan labelnya tidak disembunyikan
 local function computeInMatch()
     if not cfg.matchGate then return true end
     local ok, res = pcall(function()
+        local sig = matchSignals()
+        if sig.troops > 0 then return true end
         if cfg.waveSpec then
-            local node, a = specNode(cfg.waveSpec)
-            if not node then return false end
-            local v = readSpec(cfg.waveSpec, "wave")
-            if v == nil or v < 1 then return false end
-            if not a and node:IsA("GuiObject") and not guiVisible(node) then return false end
-            if cfg.cashSpec then
-                local cn, ca = specNode(cfg.cashSpec)
-                if cn and not ca and cn:IsA("GuiObject") and not guiVisible(cn) then return false end
-            end
-            return true
+            return sig.wave ~= nil and sig.wave >= 1 and not sig.hidden
         end
         return workspace:FindFirstChild("Troops") ~= nil
     end)
@@ -1768,6 +1772,9 @@ W.cekVal.MouseButton1Click:Connect(function()
     addLog("Wave: " .. tostring(readSpec(cfg.waveSpec, "wave") or "-") .. " <- " .. tostring(cfg.waveSpec), "info")
     addLog("Status: " .. (inMatch and "DALAM MATCH" or "LOBBY / tidak dalam match") ..
         " | gate " .. tostring(cfg.matchGate) .. " | match #" .. matchId, "info")
+    local sg = matchSignals()
+    addLog(string.format("Sinyal match: wave=%s label_tersembunyi=%s tower_di_Troops=%d cash=%s",
+        tostring(sg.wave), tostring(sg.hidden), sg.troops, tostring(sg.cash)), "info")
     addLog("Speed terbaca: " .. tostring(readSpeed()) .. " <- " .. tostring(speedSrc) ..
         " | terkirim: " .. tostring(speedSent), "info")
     local nt = 0
@@ -1856,13 +1863,17 @@ task.spawn(function()
     local lastDet = { cash = 0, wave = 0 }
     local detecting = false
     local prevIn = false
+    local outCount = 0
     while genOk() and gui.Parent do
         tick = tick + 1
         pcall(ensureTroops)
         if tick % 20 == 0 and (not ST.remote or not ST.remote.Parent) then pcall(findRemote) end
 
         if tick % 3 == 0 then
-            local now = computeInMatch()
+            local raw = computeInMatch()
+            if raw then outCount = 0 else outCount = outCount + 1 end
+            -- keluar dari match hanya jika "bukan match" konsisten ~1,2 detik (anti kedip)
+            local now = raw or (prevIn and outCount < 4)
             if now and not prevIn then
                 local newId = false
                 if os.clock() - lobbySince >= 5 or matchId == 0 then
