@@ -18,6 +18,7 @@ local CODE = {
 	UPGRADE = "\u{2042}y",
 	SELL = "\u{2042}z",
 	PLAYAGAIN = "\u{2042}}",
+	SKIP = "\u{2042}l",
 }
 local FOLDER = "TDMacro"
 local CFGFILE = FOLDER .. "/_config.json"
@@ -36,7 +37,7 @@ local ALIVE = true
 -- Config
 ------------------------------------------------------------
 pcall(function() if not isfolder(FOLDER) then makefolder(FOLDER) end end)
-local cfg = { autoSpeed = false, speed = 2, autoPlayRejoin = false, autoReplay = false, selected = "", wins = 0, loses = 0 }
+local cfg = { autoSpeed = false, speed = 2, autoPlayRejoin = false, autoReplay = false, autoSkip = false, selected = "", wins = 0, loses = 0 }
 pcall(function()
 	if isfile(CFGFILE) then
 		for k, v in pairs(HttpService:JSONDecode(readfile(CFGFILE))) do cfg[k] = v end
@@ -682,7 +683,8 @@ local bRejoin = btn(r4, "", 0, 0.5, GREY)
 local bReplay = btn(r4, "", 0.5, 0.5, GREY)
 
 local r5 = row(28)
-local bClear = btn(r5, "Clear Win/Lose", 0, 1, GREY)
+local bSkip = btn(r5, "", 0, 0.5, GREY)
+local bClear = btn(r5, "Clear Win/Lose", 0.5, 0.5, GREY)
 
 local logFrame = mk("ScrollingFrame", { Size = UDim2.new(1, -6, 0, 110), BackgroundColor3 = Color3.fromRGB(14, 15, 20), BorderSizePixel = 0, ScrollBarThickness = 3, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), LayoutOrder = (function() order += 1 return order end)() }, body)
 mk("UICorner", { CornerRadius = UDim.new(0, 5) }, logFrame)
@@ -729,7 +731,31 @@ refreshUI = function()
 	b2.BackgroundColor3 = cfg.speed == 2 and BLUE or GREY
 	tog(bRejoin, "Auto Rejoin", cfg.autoPlayRejoin)
 	tog(bReplay, "Auto Replay", cfg.autoReplay)
+	tog(bSkip, "Auto Skip", cfg.autoSkip)
 end
+
+bSkip.Activated:Connect(function()
+	cfg.autoSkip = not cfg.autoSkip
+	saveCfg()
+	refreshUI()
+	log("Auto skip wave " .. (cfg.autoSkip and "ON" or "OFF"), cfg.autoSkip and "ok" or nil)
+end)
+
+-- Auto skip wave: kirim skip tiap ~1.5 detik selama ON (tidak dicatat ke makro)
+task.spawn(function()
+	local lastWave
+	while ALIVE do
+		task.wait(1.5)
+		if cfg.autoSkip and not state.resultSeen then
+			pcall(fire, { CODE.SKIP })
+			local w = getWave()
+			if w and w ~= lastWave then
+				lastWave = w
+				log(("Auto skip wave (wave %s) | Cash %s"):format(fmt(w), fmt(getCash())))
+			end
+		end
+	end
+end)
 
 bRec.Activated:Connect(function() if rec.on then stopRec() else startRec() end end)
 bPlay.Activated:Connect(startPlay)
