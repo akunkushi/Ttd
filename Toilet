@@ -127,11 +127,60 @@ local function pathOf(inst)
 	while p and p ~= game do table.insert(t, 1, p.Name) p = p.Parent end
 	return t
 end
-local function resolveSrc(src)
-	local inst = game
-	for _, n in ipairs(src.path) do
-		inst = inst and inst:FindFirstChild(n)
+local function visibleSimple(o)
+	local p = o
+	while p do
+		if p:IsA("GuiObject") and not p.Visible then return false end
+		if p:IsA("ScreenGui") and not p.Enabled then return false end
+		p = p.Parent
 	end
+	return true
+end
+local function matchSrc(d, src)
+	if d.Name ~= src.name or d.ClassName ~= src.class then return false end
+	if src.attr then return type(d:GetAttribute(src.attr)) == "number" end
+	return true
+end
+-- cari sumber cash: path persis dulu, kalau tidak ada cari ulang berdasarkan nama+class (mis. GUI dibuat ulang tiap match)
+local function locateSrc(src)
+	local inst = game
+	for _, n in ipairs(src.path) do inst = inst and inst:FindFirstChild(n) end
+	if inst and inst ~= game then return inst end
+	if not src.name then return nil end
+	local fallback
+	local roots = { lp, RS }
+	if lp.Character then roots[#roots + 1] = lp.Character end
+	for _, r in ipairs(roots) do
+		if matchSrc(r, src) then fallback = fallback or r end
+		for _, d in ipairs(r:GetDescendants()) do
+			if matchSrc(d, src) then
+				if not d:IsA("GuiObject") or visibleSimple(d) then return d end
+				fallback = fallback or d
+			end
+		end
+	end
+	return fallback
+end
+local srcInst, srcTry = nil, 0
+local function getSrcInst(src, force)
+	if srcInst and srcInst.Parent then return srcInst end
+	srcInst = nil
+	if not force and os.clock() - srcTry < 1.5 then return nil end
+	srcTry = os.clock()
+	local inst = locateSrc(src)
+	if inst then
+		srcInst = inst
+		local np = pathOf(inst)
+		if not src.name or table.concat(np, "/") ~= table.concat(src.path, "/") then
+			src.path, src.name, src.class = np, inst.Name, inst.ClassName
+			saveCfg()
+			log("Sumber cash disimpan otomatis: " .. inst:GetFullName(), "ok")
+		end
+	end
+	return srcInst
+end
+local function resolveSrc(src)
+	local inst = getSrcInst(src)
 	if not inst then return nil end
 	if src.attr then
 		local v = inst:GetAttribute(src.attr)
@@ -821,7 +870,8 @@ local function calibrateCash()
 			if score > bs then best, bs = h, score end
 		end
 		if best then
-			cfg.cashSrc = { path = pathOf(best.c.inst), attr = best.c.attr }
+			cfg.cashSrc = { path = pathOf(best.c.inst), attr = best.c.attr, name = best.c.inst.Name, class = best.c.inst.ClassName }
+			srcInst = best.c.inst
 			saveCfg()
 			cashFn = nil
 			log(("Cash source: %s%s | sekarang %s (turun %s)"):format(best.c.inst:GetFullName(), best.c.attr and (" attr " .. best.c.attr) or "", fmt(best.now), fmt(best.drop)), "ok")
@@ -988,10 +1038,19 @@ local bCal = btn(r6, "Kalibrasi Cash", 0, 0.6, BLUE)
 local bCalReset = btn(r6, "Reset Cash", 0.6, 0.4, GREY)
 bCal.Activated:Connect(calibrateCash)
 bCalReset.Activated:Connect(function()
-	cfg.cashSrc = nil
-	cashFn = nil
-	saveCfg()
-	log("Sumber cash di-reset (auto-detect lagi)")
+	if not cfg.cashSrc then
+		log("Belum ada sumber cash tersimpan, mulai kalibrasi...")
+		calibrateCash()
+		return
+	end
+	srcInst = nil
+	local inst = getSrcInst(cfg.cashSrc, true)
+	if inst then
+		saveCfg()
+		log(("Cash tersimpan: %s | nilai sekarang %s"):format(inst:GetFullName(), fmt(getCash())), "ok")
+	else
+		log("Sumber cash tersimpan tidak ditemukan di match ini. Jalankan Kalibrasi Cash sekali lagi.", "err")
+	end
 end)
 
 local logFrame = mk("ScrollingFrame", { Size = UDim2.new(1, -6, 0, 110), BackgroundColor3 = Color3.fromRGB(14, 15, 20), BorderSizePixel = 0, ScrollBarThickness = 3, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), LayoutOrder = (function() order += 1 return order end)() }, body)
