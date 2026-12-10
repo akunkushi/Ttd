@@ -416,6 +416,7 @@ end
 ------------------------------------------------------------
 local function stopped(token) return not play.on or token ~= play.token end
 
+local speedState = { applied = false }
 local function getSpeedRemote()
 	if not SpeedRemote or not SpeedRemote.Parent then
 		SpeedRemote = RS:FindFirstChild("MatchSpeedControl")
@@ -524,7 +525,6 @@ local function startPlay()
 	refreshUI()
 	task.spawn(function()
 		log(("PLAY mulai: %d step | Cash %s"):format(#macro.steps, fmt(getCash())), "ok")
-		applySpeed()
 		repeat
 			play.id2inst, play.claimed = {}, listTroops()
 			local done = true
@@ -587,6 +587,106 @@ local function scanResult()
 		end
 	end
 end
+
+-- Cari & klik tombol UI bawaan game (menjalankan logika game sendiri, tanpa bergantung kode remote)
+local function visibleGui(o)
+	local p = o
+	while p do
+		if p:IsA("GuiObject") and not p.Visible then return false end
+		if p:IsA("ScreenGui") and not p.Enabled then return false end
+		p = p.Parent
+	end
+	return true
+end
+local btnCache = {}
+local function findBtn(key, words, excl)
+	local c = btnCache[key]
+	if c and c.Parent and visibleGui(c) then return c end
+	btnCache[key] = nil
+	local pg = lp:FindFirstChild("PlayerGui")
+	if not pg then return nil end
+	for _, d in ipairs(pg:GetDescendants()) do
+		if d:IsA("GuiButton") and not d:FindFirstAncestor("TDMacroGui") then
+			local txt = d.Name .. " " .. (d:IsA("TextButton") and d.Text or "")
+			for _, x in ipairs(d:GetDescendants()) do
+				if x:IsA("TextLabel") then txt = txt .. " " .. x.Text end
+			end
+			txt = txt:lower()
+			local hit = false
+			for _, w in ipairs(words) do if txt:find(w, 1, true) then hit = true end end
+			if hit and excl and txt:find(excl, 1, true) then hit = false end
+			if hit and visibleGui(d) then
+				btnCache[key] = d
+				return d
+			end
+		end
+	end
+end
+local function clickBtn(b)
+	local n = 0
+	if getconnections then
+		for _, name in ipairs({ "MouseButton1Click", "Activated", "MouseButton1Down", "TouchTap" }) do
+			local ok, conns = pcall(function() return getconnections(b[name]) end)
+			if ok and conns then
+				for _, cn in ipairs(conns) do
+					if pcall(function() cn:Fire() end) then n += 1 end
+				end
+			end
+			if n > 0 then break end
+		end
+	end
+	if n == 0 and firesignal then
+		pcall(firesignal, b.MouseButton1Click)
+		pcall(firesignal, b.Activated)
+		n = 1
+	end
+	return n > 0
+end
+
+-- Cari label/tombol berdasarkan teks, lalu klik: sinyal tombol + tap virtual di posisi layar
+local GuiService = game:GetService("GuiService")
+local VIM
+pcall(function() VIM = game:GetService("VirtualInputManager") end)
+local function plain(s) return (tostring(s):gsub("<[^>]+>", "")):lower() end
+local function findText(key, words, excl)
+	local c = btnCache[key]
+	if c and c.Parent and visibleGui(c) then return c end
+	btnCache[key] = nil
+	local pg = lp:FindFirstChild("PlayerGui")
+	if not pg then return nil end
+	for _, d in ipairs(pg:GetDescendants()) do
+		if (d:IsA("TextLabel") or d:IsA("TextButton")) and #d.Text < 30 and not d:FindFirstAncestor("TDMacroGui") then
+			local t = plain(d.Text)
+			for _, w in ipairs(words) do
+				if t:find(w, 1, true) and not (excl and t:find(excl, 1, true)) and visibleGui(d) then
+					btnCache[key] = d
+					return d
+				end
+			end
+		end
+	end
+end
+local function clickObj(obj)
+	local b = obj
+	for _ = 1, 6 do
+		if b and b:IsA("GuiButton") then break end
+		b = b and b.Parent
+	end
+	local sig = false
+	if b and b:IsA("GuiButton") then sig = clickBtn(b) end
+	local tap = false
+	if VIM then
+		tap = pcall(function()
+			local c = obj.AbsolutePosition + obj.AbsoluteSize / 2
+			local sg = obj:FindFirstAncestorWhichIsA("ScreenGui")
+			if not (sg and sg.IgnoreGuiInset) then c = c + GuiService:GetGuiInset() end
+			VIM:SendMouseButtonEvent(c.X, c.Y, 0, true, game, 0)
+			task.wait(0.06)
+			VIM:SendMouseButtonEvent(c.X, c.Y, 0, false, game, 0)
+		end)
+	end
+	return sig, tap
+end
 task.spawn(function()
 	while ALIVE do
 		task.wait(1.5)
@@ -605,7 +705,14 @@ task.spawn(function()
 					while ALIVE and cfg.autoReplay and state.resultSeen and n < 6 do
 						n += 1
 						log(("Auto play again (percobaan %d)"):format(n), "ok")
-						pcall(fire, { CODE.PLAYAGAIN })
+						local pb = findText("again", { "play again" })
+						if pb then
+							local sig, tap = clickObj(pb)
+							log(("Klik Play Again: %s | sinyal=%s tap=%s"):format(pb:GetFullName(), tostring(sig), tostring(tap)), "ok")
+						else
+							log("Teks 'Play Again' tidak ditemukan di layar, coba lewat remote", "err")
+							pcall(fire, { CODE.PLAYAGAIN })
+						end
 						task.wait(5)
 					end
 				end)
@@ -613,8 +720,7 @@ task.spawn(function()
 		elseif not kind then
 			if state.resultSeen then
 				state.resultSeen = false
-				-- match baru: kirim speed SEKALI saja
-				task.delay(4, function() if ALIVE then pcall(applySpeed) end end)
+				speedState.applied = false
 			end
 		end
 	end
@@ -937,14 +1043,22 @@ end)
 
 -- Auto skip wave: kirim skip tiap ~1.5 detik selama ON (tidak dicatat ke makro)
 task.spawn(function()
-	local lastWave, announced = nil, false
+	local lastWave, announced, everBtn = nil, false, false
 	while ALIVE do
 		task.wait(1.5)
 		if cfg.autoSkip and not state.resultSeen then
-			local ok, err = pcall(fire, { CODE.SKIP })
+			local sb = findText("skip", { "skip" }, "auto")
+			local ok, err, via = true, nil, "UI"
+			if sb then
+				everBtn = true
+				clickObj(sb)
+			elseif not everBtn then
+				via = "remote"
+				ok, err = pcall(fire, { CODE.SKIP })
+			end
 			if not announced then
 				announced = true
-				log(ok and ("Auto skip mengirim kode (panjang %d). Kalau wave tidak maju, tekan 'Pelajari Skip'."):format(#CODE.SKIP) or ("Auto skip error: " .. tostring(err)), ok and nil or "err")
+				log(ok and ("Auto skip aktif via " .. via .. (sb and (": " .. sb:GetFullName()) or "")) or ("Auto skip error: " .. tostring(err)), ok and "ok" or "err")
 			end
 			local w = getWave()
 			if w and w ~= lastWave then
@@ -983,9 +1097,28 @@ bRec.Activated:Connect(function() if rec.on then stopRec() else startRec() end e
 bPlay.Activated:Connect(startPlay)
 bStop.Activated:Connect(function() stopRec() stopPlay() end)
 bSave.Activated:Connect(function() if rec.on then stopRec() end saveMacro(nameBox.Text) refreshList() end)
-bAutoSpeed.Activated:Connect(function() cfg.autoSpeed = not cfg.autoSpeed saveCfg() refreshUI() applySpeed() end)
-b15.Activated:Connect(function() cfg.speed = 1.5 saveCfg() refreshUI() applySpeed() end)
-b2.Activated:Connect(function() cfg.speed = 2 saveCfg() refreshUI() applySpeed() end)
+bAutoSpeed.Activated:Connect(function() cfg.autoSpeed = not cfg.autoSpeed saveCfg() refreshUI() speedState.applied = false end)
+b15.Activated:Connect(function() cfg.speed = 1.5 saveCfg() refreshUI() speedState.applied = false end)
+b2.Activated:Connect(function() cfg.speed = 2 saveCfg() refreshUI() speedState.applied = false end)
+
+-- Auto speed: kirim SEKALI hanya ketika wave 1 terdeteksi (reset saat wave > 1 / match baru)
+task.spawn(function()
+	while ALIVE do
+		task.wait(0.5)
+		if cfg.autoSpeed then
+			local w = getWave()
+			if w == 1 then
+				if not speedState.applied then
+					speedState.applied = true
+					log("Wave 1 terdeteksi -> set speed x" .. tostring(cfg.speed), "ok")
+					pcall(applySpeed)
+				end
+			elseif w and w > 1 then
+				speedState.applied = false
+			end
+		end
+	end
+end)
 bRejoin.Activated:Connect(function() cfg.autoPlayRejoin = not cfg.autoPlayRejoin saveCfg() refreshUI() end)
 bReplay.Activated:Connect(function() cfg.autoReplay = not cfg.autoReplay saveCfg() refreshUI() end)
 bClear.Activated:Connect(function() cfg.wins, cfg.loses = 0, 0 saveCfg() refreshUI() log("Win/Lose di-reset ke 0") end)
