@@ -96,6 +96,19 @@ end
 
 local cashFn, cashSrc, lastCashFind = nil, nil, 0
 local function findCash()
+	-- HUD match ada di PlayerGui.Match (sama dengan label wave): utamakan label cash di sana, bukan cash lobby
+	local pgm = lp:FindFirstChild("PlayerGui")
+	local mg = pgm and pgm:FindFirstChild("Match")
+	if mg then
+		for _, d in ipairs(mg:GetDescendants()) do
+			if d:IsA("TextLabel") and nameHas(d.Name, CASHN) and parseNum(d.Text) then
+				local sg = d:FindFirstAncestorWhichIsA("ScreenGui")
+				if not sg or sg.Enabled then
+					return function() return parseNum(d.Text) end, "gui " .. d:GetFullName()
+				end
+			end
+		end
+	end
 	local ls = lp:FindFirstChild("leaderstats")
 	if ls then
 		for _, v in ipairs(ls:GetChildren()) do
@@ -325,7 +338,7 @@ end
 local macro = { name = "", steps = {}, speed = 1 }
 local rec = { on = false, inst2id = {}, nextId = 1, seq = 0 }
 local play = { on = false, token = 0, id2inst = {}, claimed = {} }
-local state = { resultSeen = false, none = 0 }
+local state = { resultSeen = false, none = 0, resultCount = 0 }
 local learn = { skip = false, again = false }
 local refreshUI = function() end
 
@@ -541,7 +554,7 @@ end
 local function execStep(step, token)
 	local lastW
 	while not stopped(token) do
-		if state.resultSeen then return "ended" end
+		if state.resultCount > (play.resBase or 0) then return "ended" end
 		local w = getWave()
 		if not w or w >= (step.wave or 0) then break end
 		if w ~= lastW then
@@ -552,7 +565,7 @@ local function execStep(step, token)
 	end
 	local tries, notified = 0, false
 	while not stopped(token) do
-		if state.resultSeen then return "ended" end
+		if state.resultCount > (play.resBase or 0) then return "ended" end
 		local cash = getCash()
 		if (step.cost or 0) > 0 and cash and cash < step.cost then
 			if not notified then
@@ -588,8 +601,24 @@ local function startPlay()
 	refreshUI()
 	task.spawn(function()
 		log(("PLAY mulai: %d step | Cash %s"):format(#macro.steps, fmt(getCash())), "ok")
+		local firstIter = true
 		repeat
 			play.id2inst, play.claimed = {}, listTroops()
+			play.resBase = state.resultCount
+			-- ada intermission ~20 detik sebelum wave 1: tunggu wave 1 muncul dulu
+			local strict, notified = not firstIter, false
+			while not stopped(token) do
+				local w = getWave()
+				if w and ((strict and w == 1) or (not strict and w >= 1)) then break end
+				if not notified then
+					notified = true
+					log("Menunggu wave 1 muncul sebelum makro dimulai...")
+				end
+				task.wait(0.3)
+			end
+			if stopped(token) then break end
+			firstIter = false
+			log("Wave 1 muncul: makro dimulai | Cash " .. fmt(getCash()), "ok")
 			local done = true
 			for i, step in ipairs(macro.steps) do
 				if stopped(token) then done = false break end
@@ -599,7 +628,7 @@ local function startPlay()
 			end
 			if done and not stopped(token) then log("Semua step selesai", "ok") end
 			if not cfg.autoReplay then break end
-			while not stopped(token) and not state.resultSeen do task.wait(0.5) end
+			while not stopped(token) and state.resultCount <= (play.resBase or 0) do task.wait(0.5) end
 			if stopped(token) then break end
 			-- Play again dikirim oleh watcher hasil match (Auto Replay). Tunggu match baru.
 			local t = os.clock()
@@ -757,6 +786,7 @@ task.spawn(function()
 		kind = ok and kind or nil
 		if kind and not state.resultSeen then
 			state.resultSeen = true
+			state.resultCount += 1
 			if kind == "win" then cfg.wins += 1 else cfg.loses += 1 end
 			saveCfg()
 			log(("Hasil match: %s | Win %d / Lose %d"):format(kind:upper(), cfg.wins, cfg.loses), kind == "win" and "ok" or "err")
