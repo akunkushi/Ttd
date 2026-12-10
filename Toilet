@@ -339,6 +339,10 @@ end
 -- dipanggil dari hook (hanya aksi manual player)
 getgenv().TDM_HANDLER = function(remote, args)
 	if not ALIVE then return end
+	if type(args[1]) == "table" then
+		if args[1] == getgenv().TDM_LASTARG then return end
+		getgenv().TDM_LASTARG = args[1]
+	end
 	if remote == SpeedRemote then
 		if rec.on and args[1] == "SetSpeed" and type(args[2]) == "number" then macro.speed = args[2] end
 		return
@@ -348,6 +352,7 @@ getgenv().TDM_HANDLER = function(remote, args)
 	local inner = outer[1]
 	local code = inner[1]
 	local lk = (learn.skip and "skip") or (learn.again and "again") or nil
+	if lk then learn.hit = true end
 	if lk and inner[2] == nil and type(code) == "string" and #code > 1 then
 		learn.skip, learn.again = false, false
 		if lk == "skip" then CODE.SKIP = code cfg.codeSkip = code else CODE.PLAYAGAIN = code cfg.codeAgain = code end
@@ -367,19 +372,34 @@ end
 getgenv().TDM_REMOTE = DataRemote
 getgenv().TDM_SPEEDREMOTE = SpeedRemote
 
-if not getgenv().TDM_HOOKED then
-	getgenv().TDM_HOOKED = true
-	local old
-	old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
-		if (self == getgenv().TDM_REMOTE or self == getgenv().TDM_SPEEDREMOTE) and getnamecallmethod() == "FireServer" and not checkcaller() then
+if not getgenv().TDM_HOOKED3 then
+	getgenv().TDM_HOOKED3 = true
+	local function capture(self, ...)
+		if (self == getgenv().TDM_REMOTE or self == getgenv().TDM_SPEEDREMOTE) and not checkcaller() then
 			local h = getgenv().TDM_HANDLER
-			if h then
-				local args = { ... }
-				task.spawn(h, self, args)
-			end
+			if h then task.spawn(h, self, { ... }) end
 		end
-		return old(self, ...)
-	end))
+	end
+	-- Hook 1: __namecall (remote:FireServer(...))
+	local ok1, e1 = pcall(function()
+		local old
+		old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+			if getnamecallmethod() == "FireServer" then capture(self, ...) end
+			return old(self, ...)
+		end))
+	end)
+	-- Hook 2: fungsi FireServer langsung (game yang memanggil lewat referensi fungsi)
+	local ok2, e2 = pcall(function()
+		local re = Instance.new("RemoteEvent")
+		local oldFS
+		oldFS = hookfunction(re.FireServer, newcclosure(function(self, ...)
+			capture(self, ...)
+			return oldFS(self, ...)
+		end))
+	end)
+	getgenv().TDM_HOOKSTATUS = ("namecall=%s function=%s"):format(tostring(ok1), tostring(ok2))
+	if not ok1 then warn("[TDM] hook namecall gagal: " .. tostring(e1)) end
+	if not ok2 then warn("[TDM] hook function gagal: " .. tostring(e2)) end
 end
 
 ------------------------------------------------------------
@@ -930,14 +950,23 @@ local r7 = row(28)
 logFrame.LayoutOrder = order + 1
 local bLearn = btn(r7, "Pelajari Skip", 0, 0.5, BLUE)
 local bLearn2 = btn(r7, "Pelajari Play Again", 0.5, 0.5, BLUE)
-bLearn.Activated:Connect(function()
-	learn.skip, learn.again = true, false
-	log("Sekarang klik tombol SKIP WAVE di game (sekali saja)...", "ok")
-end)
-bLearn2.Activated:Connect(function()
-	learn.again, learn.skip = true, false
-	log("Sekarang klik tombol PLAY AGAIN di game (sekali saja)...", "ok")
-end)
+local function startLearn(kind, label)
+	learn.skip, learn.again = kind == "skip", kind == "again"
+	learn.hit = false
+	log(("Hook: %s"):format(tostring(getgenv().TDM_HOOKSTATUS)))
+	log("Sekarang klik tombol " .. label .. " di game (sekali saja)...", "ok")
+	task.delay(8, function()
+		if (learn.skip or learn.again) then
+			if learn.hit then
+				log("Hook aktif, tapi klik belum cocok. Klik tombolnya sekali lagi.", "err")
+			else
+				log("Tidak ada FireServer yang tertangkap: hook tidak aktif di executor ini.", "err")
+			end
+		end
+	end)
+end
+bLearn.Activated:Connect(function() startLearn("skip", "SKIP WAVE") end)
+bLearn2.Activated:Connect(function() startLearn("again", "PLAY AGAIN") end)
 
 bRec.Activated:Connect(function() if rec.on then stopRec() else startRec() end end)
 bPlay.Activated:Connect(startPlay)
