@@ -116,8 +116,31 @@ local function findCash()
 		end
 	end
 end
+local function pathOf(inst)
+	local t, p = {}, inst
+	while p and p ~= game do table.insert(t, 1, p.Name) p = p.Parent end
+	return t
+end
+local function resolveSrc(src)
+	local inst = game
+	for _, n in ipairs(src.path) do
+		inst = inst and inst:FindFirstChild(n)
+	end
+	if not inst then return nil end
+	if src.attr then
+		local v = inst:GetAttribute(src.attr)
+		return type(v) == "number" and v or nil
+	end
+	if inst:IsA("ValueBase") then return type(inst.Value) == "number" and inst.Value or nil end
+	if inst:IsA("TextLabel") then return parseNum(inst.Text) end
+end
 local function getCash()
 	if CASH_OVERRIDE then local ok, v = pcall(CASH_OVERRIDE) return ok and v or nil end
+	-- sumber hasil kalibrasi: dipakai terus, tidak fallback ke cash lobby
+	if cfg.cashSrc then
+		local ok, v = pcall(resolveSrc, cfg.cashSrc)
+		return ok and v or nil
+	end
 	if cashFn then
 		local ok, v = pcall(cashFn)
 		if ok and v then return v end
@@ -533,6 +556,99 @@ end)
 ------------------------------------------------------------
 -- Save / Load / Delete
 ------------------------------------------------------------
+-- Kalibrasi cash: cari sumber angka yang BERKURANG saat kamu place tower di match
+local calibrating = false
+local function buildCands()
+	local out = {}
+	local function add(inst)
+		for k, v in pairs(inst:GetAttributes()) do
+			if type(v) == "number" then out[#out + 1] = { inst = inst, attr = k } end
+		end
+		if inst:IsA("ValueBase") then
+			local ok, v = pcall(function() return inst.Value end)
+			if ok and type(v) == "number" then out[#out + 1] = { inst = inst } end
+		elseif inst:IsA("TextLabel") and parseNum(inst.Text) then
+			out[#out + 1] = { inst = inst, gui = true }
+		end
+	end
+	add(lp)
+	if lp.Character then add(lp.Character) end
+	for _, d in ipairs(lp:GetDescendants()) do add(d) end
+	for _, d in ipairs(RS:GetDescendants()) do add(d) end
+	add(workspace)
+	for _, d in ipairs(workspace:GetChildren()) do add(d) end
+	return out
+end
+local function readC(c)
+	if c.attr then
+		local v = c.inst:GetAttribute(c.attr)
+		return type(v) == "number" and v or nil
+	elseif c.gui then
+		return parseNum(c.inst.Text)
+	end
+	local ok, v = pcall(function() return c.inst.Value end)
+	return ok and type(v) == "number" and v or nil
+end
+local function calibrateCash()
+	if calibrating then return end
+	calibrating = true
+	task.spawn(function()
+		log("Kalibrasi cash: jangan lakukan apa pun 2 detik...")
+		local cands = buildCands()
+		local base, noisy = {}, {}
+		for i, c in ipairs(cands) do base[i] = readC(c) end
+		task.wait(2)
+		for i, c in ipairs(cands) do
+			local v = readC(c)
+			if v ~= base[i] then noisy[i] = true end
+			base[i] = v
+		end
+		log("SEKARANG place 1 tower di match (cash harus berkurang). Menunggu 60 detik...", "ok")
+		local deadline, found = os.clock() + 60, false
+		while ALIVE and os.clock() < deadline and not found do
+			task.wait(0.3)
+			for i, c in ipairs(cands) do
+				if not noisy[i] then
+					local v = readC(c)
+					if v and base[i] and v < base[i] then found = true break end
+				end
+			end
+		end
+		if not found then
+			log("Kalibrasi gagal (tidak ada angka yang berkurang). Coba lagi.", "err")
+			calibrating = false
+			return
+		end
+		task.wait(0.8)
+		local hits, dropCount = {}, {}
+		for i, c in ipairs(cands) do
+			if not noisy[i] then
+				local v = readC(c)
+				if v and base[i] and v < base[i] then
+					local drop = base[i] - v
+					hits[#hits + 1] = { c = c, drop = drop, now = v }
+					dropCount[drop] = (dropCount[drop] or 0) + 1
+				end
+			end
+		end
+		local best, bs = nil, -1
+		for _, h in ipairs(hits) do
+			local nm = h.c.attr or h.c.inst.Name
+			local score = (dropCount[h.drop] or 0) * 2
+			if nameHas(nm, CASHN) then score += 5 end
+			if not h.c.gui then score += 1 end
+			if score > bs then best, bs = h, score end
+		end
+		if best then
+			cfg.cashSrc = { path = pathOf(best.c.inst), attr = best.c.attr }
+			saveCfg()
+			cashFn = nil
+			log(("Cash source: %s%s | sekarang %s (turun %s)"):format(best.c.inst:GetFullName(), best.c.attr and (" attr " .. best.c.attr) or "", fmt(best.now), fmt(best.drop)), "ok")
+		end
+		calibrating = false
+	end)
+end
+
 local function clean(n) return (tostring(n):gsub("[^%w_%- ]", ""):gsub("^%s+", ""):gsub("%s+$", "")) end
 local function path(n) return FOLDER .. "/" .. n .. ".json" end
 local function saveMacro(name)
@@ -685,6 +801,17 @@ local bReplay = btn(r4, "", 0.5, 0.5, GREY)
 local r5 = row(28)
 local bSkip = btn(r5, "", 0, 0.5, GREY)
 local bClear = btn(r5, "Clear Win/Lose", 0.5, 0.5, GREY)
+
+local r6 = row(28)
+local bCal = btn(r6, "Kalibrasi Cash", 0, 0.6, BLUE)
+local bCalReset = btn(r6, "Reset Cash", 0.6, 0.4, GREY)
+bCal.Activated:Connect(calibrateCash)
+bCalReset.Activated:Connect(function()
+	cfg.cashSrc = nil
+	cashFn = nil
+	saveCfg()
+	log("Sumber cash di-reset (auto-detect lagi)")
+end)
 
 local logFrame = mk("ScrollingFrame", { Size = UDim2.new(1, -6, 0, 110), BackgroundColor3 = Color3.fromRGB(14, 15, 20), BorderSizePixel = 0, ScrollBarThickness = 3, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), LayoutOrder = (function() order += 1 return order end)() }, body)
 mk("UICorner", { CornerRadius = UDim.new(0, 5) }, logFrame)
