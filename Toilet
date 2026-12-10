@@ -21,7 +21,9 @@ local CODE = {
 	SKIP = "\u{2042}l",
 }
 local FOLDER = "TDMacro"
-local CFGFILE = FOLDER .. "/_config.json"
+local OLDCFG = FOLDER .. "/_config.json"
+-- config & win/lose dipisah per akun (Delta clone berbagi folder dengan Delta utama)
+local CFGFILE = FOLDER .. "/_config_" .. tostring(lp.UserId) .. ".json"
 -- Jika auto-detect cash/wave salah, isi function sendiri. Contoh:
 -- local CASH_OVERRIDE = function() return lp.leaderstats.Cash.Value end
 local CASH_OVERRIDE = nil
@@ -41,6 +43,10 @@ local cfg = { autoSpeed = false, speed = 2, autoPlayRejoin = false, autoReplay =
 pcall(function()
 	if isfile(CFGFILE) then
 		for k, v in pairs(HttpService:JSONDecode(readfile(CFGFILE))) do cfg[k] = v end
+	elseif isfile(OLDCFG) then
+		-- config lama (bersama): ambil pengaturan, tapi win/lose mulai dari 0 untuk akun ini
+		for k, v in pairs(HttpService:JSONDecode(readfile(OLDCFG))) do cfg[k] = v end
+		cfg.wins, cfg.loses = 0, 0
 	end
 end)
 cfg.cashSrc = nil -- hasil kalibrasi lama dibuang; default pakai auto-detect (otomatis mengikuti cash match)
@@ -671,11 +677,31 @@ end
 local function scanResult()
 	local pg = lp:FindFirstChild("PlayerGui")
 	if not pg then return nil end
+	-- Sumber utama: label FinishUI...MatchOutcome ("You lost!" / "You won!"/"Victory!")
+	local fin = pg:FindFirstChild("FinishUI")
+	local outcomeExists = false
+	if fin then
+		for _, d in ipairs(fin:GetDescendants()) do
+			if d:IsA("TextLabel") and d.Name == "MatchOutcome" then
+				outcomeExists = true
+				if d.Text ~= "" and shown(d) then
+					local t = d.Text:lower()
+					if t:find("los", 1, true) or t:find("defeat", 1, true) or t:find("fail", 1, true) or t:find("over", 1, true) then
+						return "lose"
+					elseif t:find("win", 1, true) or t:find("won", 1, true) or t:find("victory", 1, true) or t:find("clear", 1, true) or t:find("complete", 1, true) then
+						return "win"
+					end
+				end
+			end
+		end
+	end
+	if outcomeExists then return nil end
+	-- Cadangan (kalau game tidak punya MatchOutcome): cari teks umum, KALAH diperiksa lebih dulu
 	for _, d in ipairs(pg:GetDescendants()) do
 		if d:IsA("TextLabel") and d.Text ~= "" and #d.Text < 40 then
 			local t = d.Text:lower()
-			for _, w in ipairs(WINW) do if t:find(w, 1, true) and shown(d) then return "win" end end
 			for _, w in ipairs(LOSEW) do if t:find(w, 1, true) and shown(d) then return "lose" end end
+			for _, w in ipairs(WINW) do if t:find(w, 1, true) and shown(d) then return "win" end end
 		end
 	end
 end
