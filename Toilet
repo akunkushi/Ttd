@@ -1051,11 +1051,18 @@ end)
 
 -- Auto skip wave: kirim skip tiap ~1.5 detik selama ON (tidak dicatat ke makro)
 task.spawn(function()
-	local lastWave, announced, everBtn = nil, false, false
+	local lastWave, announced, everBtn, waitLogged = nil, false, false, false
 	while ALIVE do
 		task.wait(1.5)
 		local okS, errS = pcall(function()
-		if cfg.autoSkip then
+		local w0 = getWave()
+		if cfg.autoSkip and not (w0 and w0 >= 1) then
+			if not waitLogged then
+				waitLogged = true
+				log("Auto skip menunggu wave 1 muncul...")
+			end
+		elseif cfg.autoSkip then
+			waitLogged = false
 			local sb = findText("skip", { "skip" }, "auto")
 			local ok, err, via = true, nil, "UI+remote"
 			if sb then
