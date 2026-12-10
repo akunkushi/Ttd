@@ -52,6 +52,8 @@ end)
 cfg.cashSrc = nil -- hasil kalibrasi lama dibuang; default pakai auto-detect (otomatis mengikuti cash match)
 if cfg.codeSkip then CODE.SKIP = cfg.codeSkip end
 if cfg.codeAgain then CODE.PLAYAGAIN = cfg.codeAgain end
+if cfg.codeUpgrade then CODE.UPGRADE = cfg.codeUpgrade end
+if cfg.codeSell then CODE.SELL = cfg.codeSell end
 local function saveCfg() pcall(function() writefile(CFGFILE, HttpService:JSONEncode(cfg)) end) end
 
 ------------------------------------------------------------
@@ -418,6 +420,59 @@ local function onSell(tower)
 	refreshUI()
 end
 
+local function hexs(s)
+	local t = {}
+	for i = 1, math.min(#s, 8) do t[#t + 1] = string.format("%02X", s:byte(i)) end
+	return table.concat(t, " ")
+end
+
+-- Aksi manual pada tower (upgrade/sell): jenis aksi ditentukan dari HASIL (tower hilang = sell, cash turun/data berubah = upgrade),
+-- bukan dari kode. Kalau kodenya berbeda dari yang tersimpan, opcode otomatis diperbarui.
+local function onTowerOp(code, tower)
+	if type(code) ~= "string" then return end
+	local id = rec.inst2id[tower]
+	local s0, c0, wave = sig(tower), getCash(), getWave() or 0
+	rec.seq += 1
+	local seq = rec.seq
+	local sold, upgraded = false, false
+	local deadline = os.clock() + 2.5
+	repeat
+		if not alive(tower) then sold = true break end
+		if sig(tower) ~= s0 then upgraded = true break end
+		local c = getCash()
+		if c0 and c and c < c0 then upgraded = true break end
+		task.wait(0.1)
+	until os.clock() > deadline
+	if not (sold or upgraded) then
+		log(("Aksi manual pada tower tidak berhasil/tidak dikenali (kode %s) | Cash %s"):format(hexs(code), fmt(getCash())), "err")
+		return
+	end
+	if sold and code ~= CODE.SELL then
+		log(("Opcode SELL diperbarui: %s -> %s"):format(hexs(CODE.SELL), hexs(code)), "ok")
+		CODE.SELL = code
+		cfg.codeSell = code
+		saveCfg()
+	elseif upgraded and code ~= CODE.UPGRADE then
+		log(("Opcode UPGRADE diperbarui: %s -> %s"):format(hexs(CODE.UPGRADE), hexs(code)), "ok")
+		CODE.UPGRADE = code
+		cfg.codeUpgrade = code
+		saveCfg()
+	end
+	if not rec.on then return end
+	if not id then log("Aksi tidak dicatat (tower tidak dikenal / di-place sebelum record)", "err") return end
+	if sold then
+		addStep({ seq = seq, t = "sell", id = id, wave = wave, cost = 0 })
+		log(("REC sell #%d | wave %s | kode %s | Cash %s"):format(id, fmt(wave), hexs(code), fmt(getCash())), "ok")
+	else
+		task.wait(0.3)
+		local c1 = getCash()
+		local cost = (c0 and c1) and math.max(0, c0 - c1) or 0
+		addStep({ seq = seq, t = "upgrade", id = id, wave = wave, cost = cost })
+		log(("REC upgrade #%d | wave %s | kode %s | biaya ~%s | Cash %s"):format(id, fmt(wave), hexs(code), fmt(cost), fmt(c1)), "ok")
+	end
+	refreshUI()
+end
+
 -- dipanggil dari hook (hanya aksi manual player)
 getgenv().TDM_HANDLER = function(remote, args)
 	if not ALIVE then return end
@@ -454,10 +509,8 @@ getgenv().TDM_HANDLER = function(remote, args)
 	if code == CODE.PLACE and typeof(inner[3]) == "Vector3" then
 		local name, pos, r = inner[2], inner[3], inner[4]
 		task.spawn(onPlace, name, pos, r)
-	elseif code == CODE.UPGRADE and typeof(inner[2]) == "Instance" then
-		task.spawn(onUpgrade, inner[2])
-	elseif code == CODE.SELL and typeof(inner[2]) == "Instance" then
-		task.spawn(onSell, inner[2])
+	elseif typeof(inner[2]) == "Instance" and code ~= CODE.PLAYAGAIN and code ~= CODE.SKIP then
+		task.spawn(onTowerOp, code, inner[2])
 	end
 end
 getgenv().TDM_REMOTE = DataRemote
@@ -519,7 +572,9 @@ local function applySpeed(silent)
 	if not silent then log(("Auto speed x%s dikirim (record memakai x%s)"):format(cfg.speed, macro.speed or 1), "ok") end
 end
 
-local function doStep(step)
+local uiUpgrade -- didefinisikan setelah clickObj
+local function doStep(step, tries)
+	tries = tries or 0
 	if step.t == "place" then
 		local before = listTroops()
 		local pos = Vector3.new(step.x, step.y, step.z)
@@ -540,10 +595,19 @@ local function doStep(step)
 	end
 	if step.t == "upgrade" then
 		local s0, c0 = sig(tower), getCash()
-		fire({ CODE.UPGRADE, tower })
+		if tries >= 2 and tries % 2 == 0 and uiUpgrade then
+			log("Upgrade lewat UI (tap tower + tombol Upgrade)...")
+			pcall(uiUpgrade, tower)
+		else
+			fire({ CODE.UPGRADE, tower })
+		end
 		if waitUpgrade(tower, s0, c0, 2.5) then
 			log(("PLAY upgrade #%d OK | Cash %s"):format(step.id, fmt(getCash())), "ok")
 			return true
+		end
+		if tries < 3 then
+			log(("Diag upgrade #%d: kode=%s tower=%s | data sebelum=[%s] sesudah=[%s] | cash %s -> %s | biaya tercatat ~%s"):format(
+				step.id, hexs(CODE.UPGRADE), tower:GetFullName(), s0, sig(tower), fmt(c0), fmt(getCash()), fmt(step.cost)), "err")
 		end
 		return false
 	elseif step.t == "sell" then
@@ -580,7 +644,7 @@ local function execStep(step, token)
 			end
 			task.wait(0.25)
 		else
-			local r = doStep(step)
+			local r = doStep(step, tries)
 			if r == true or r == "skip" then return true end
 			tries += 1
 			notified = false
@@ -804,6 +868,26 @@ local function clickObj(obj)
 		end)
 	end
 	return sig, tap
+end
+
+-- Cadangan upgrade: tap tower di layar (membuka InspectMenu) lalu tekan tombol Upgrade seperti pemain sungguhan
+uiUpgrade = function(tower)
+	local cam = workspace.CurrentCamera
+	local p = posOf(tower)
+	if not (cam and p and VIM) then log("UI upgrade: kamera/posisi/VIM tidak tersedia", "err") return false end
+	local v, on = cam:WorldToScreenPoint(p + Vector3.new(0, 2, 0))
+	if not on then log("UI upgrade: tower di luar layar", "err") return false end
+	VIM:SendMouseButtonEvent(v.X, v.Y, 0, true, game, 0)
+	task.wait(0.06)
+	VIM:SendMouseButtonEvent(v.X, v.Y, 0, false, game, 0)
+	task.wait(0.7)
+	local pg = lp:FindFirstChild("PlayerGui")
+	local m = pg and pg:FindFirstChild("Match")
+	local im = m and m:FindFirstChild("InspectMenu")
+	local up = im and im:FindFirstChild("Upgrade")
+	if not up then log("UI upgrade: InspectMenu.Upgrade tidak ditemukan", "err") return false end
+	clickObj(up)
+	return true
 end
 task.spawn(function()
 	while ALIVE do
