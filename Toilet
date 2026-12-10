@@ -51,9 +51,13 @@ local function saveCfg() pcall(function() writefile(CFGFILE, HttpService:JSONEnc
 -- Log
 ------------------------------------------------------------
 local uiLog
+local logBuf = {}
 local function log(msg, kind)
 	print("[TDM] " .. msg)
-	if uiLog then uiLog(os.date("%H:%M:%S") .. " " .. msg, kind) end
+	local line = os.date("%H:%M:%S") .. " " .. msg
+	logBuf[#logBuf + 1] = line
+	if #logBuf > 400 then table.remove(logBuf, 1) end
+	if uiLog then uiLog(line, kind) end
 end
 
 ------------------------------------------------------------
@@ -262,7 +266,7 @@ end
 local macro = { name = "", steps = {}, speed = 1 }
 local rec = { on = false, inst2id = {}, nextId = 1, seq = 0 }
 local play = { on = false, token = 0, id2inst = {}, claimed = {} }
-local state = { resultSeen = false }
+local state = { resultSeen = false, none = 0 }
 local learn = { skip = false, again = false }
 local refreshUI = function() end
 
@@ -698,16 +702,18 @@ task.spawn(function()
 			saveCfg()
 			log(("Hasil match: %s | Win %d / Lose %d"):format(kind:upper(), cfg.wins, cfg.loses), kind == "win" and "ok" or "err")
 			refreshUI()
-			if cfg.autoReplay then
+			if false then -- digantikan loop Auto Play Again mandiri di bawah
 				task.spawn(function()
 					task.wait(3)
 					local n = 0
 					while ALIVE and cfg.autoReplay and state.resultSeen and n < 6 do
 						n += 1
 						log(("Auto play again (percobaan %d)"):format(n), "ok")
-						local pb = findText("again", { "play again" })
+						local okF, pb = pcall(findText, "again", { "play again" })
+						if not okF then log("Error cari Play Again: " .. tostring(pb), "err") pb = nil end
 						if pb then
-							local sig, tap = clickObj(pb)
+							local okC, sig, tap = pcall(clickObj, pb)
+							if not okC then log("Error klik Play Again: " .. tostring(sig), "err") sig, tap = false, false end
 							log(("Klik Play Again: %s | sinyal=%s tap=%s"):format(pb:GetFullName(), tostring(sig), tostring(tap)), "ok")
 						else
 							log("Teks 'Play Again' tidak ditemukan di layar, coba lewat remote", "err")
@@ -718,11 +724,13 @@ task.spawn(function()
 				end)
 			end
 		elseif not kind then
-			if state.resultSeen then
+			state.none += 1
+			if state.resultSeen and state.none >= 3 then
 				state.resultSeen = false
 				speedState.applied = false
 			end
 		end
+		if kind then state.none = 0 end
 	end
 end)
 
@@ -1046,12 +1054,14 @@ task.spawn(function()
 	local lastWave, announced, everBtn = nil, false, false
 	while ALIVE do
 		task.wait(1.5)
-		if cfg.autoSkip and not state.resultSeen then
+		local okS, errS = pcall(function()
+		if cfg.autoSkip then
 			local sb = findText("skip", { "skip" }, "auto")
-			local ok, err, via = true, nil, "UI"
+			local ok, err, via = true, nil, "UI+remote"
 			if sb then
 				everBtn = true
 				clickObj(sb)
+				pcall(fire, { CODE.SKIP })
 			elseif not everBtn then
 				via = "remote"
 				ok, err = pcall(fire, { CODE.SKIP })
@@ -1068,6 +1078,8 @@ task.spawn(function()
 		elseif not cfg.autoSkip then
 			announced = false
 		end
+		end)
+		if not okS then log("Error auto skip: " .. tostring(errS), "err") task.wait(3) end
 	end
 end)
 
@@ -1093,6 +1105,71 @@ end
 bLearn.Activated:Connect(function() startLearn("skip", "SKIP WAVE") end)
 bLearn2.Activated:Connect(function() startLearn("again", "PLAY AGAIN") end)
 
+do
+	local function hexOf(s)
+		local t = {}
+		for i = 1, math.min(#s, 8) do t[#t + 1] = string.format("%02X", s:byte(i)) end
+		return table.concat(t, " ")
+	end
+	local function safe(f)
+		task.spawn(function()
+			local ok, e = pcall(f)
+			if not ok then log("Error: " .. tostring(e), "err") end
+		end)
+	end
+	local function diagnose()
+		log("=== DIAGNOSA ===", "ok")
+		log("Hook: " .. tostring(getgenv().TDM_HOOKSTATUS))
+		log(("Fungsi: getconnections=%s firesignal=%s VIM=%s clipboard=%s"):format(tostring(getconnections ~= nil), tostring(firesignal ~= nil), tostring(VIM ~= nil), tostring(setclipboard ~= nil)))
+		log("Kode skip: " .. hexOf(CODE.SKIP) .. " | play again: " .. hexOf(CODE.PLAYAGAIN))
+		log(("AutoSkip=%s AutoReplay=%s AutoSpeed=%s | wave=%s cash=%s | layarHasil=%s"):format(tostring(cfg.autoSkip), tostring(cfg.autoReplay), tostring(cfg.autoSpeed), fmt(getWave()), fmt(getCash()), tostring(state.resultSeen)))
+		local n = 0
+		local pg = lp:FindFirstChild("PlayerGui")
+		if pg then
+			for _, d in ipairs(pg:GetDescendants()) do
+				if (d:IsA("TextLabel") or d:IsA("TextButton")) and #d.Text < 30 and not d:FindFirstAncestor("TDMacroGui") then
+					local t = plain(d.Text)
+					if t:find("skip") or t:find("again") or t:find("lobby") or t:find("lost") or t:find("victory") then
+						n += 1
+						if n <= 12 then log(("UI '%s' vis=%s %s"):format(d.Text, tostring(visibleGui(d)), d:GetFullName())) end
+					end
+				end
+			end
+		end
+		log(("Teks terkait ditemukan: %d"):format(n))
+	end
+	local function testBtn(key, words, excl, code, label)
+		local o = findText(key, words, excl)
+		if o then
+			local sig, tap = clickObj(o)
+			log(("TES %s UI: %s | sinyal=%s tap=%s"):format(label, o:GetFullName(), tostring(sig), tostring(tap)), "ok")
+		else
+			log(("TES %s: teks tidak ditemukan di layar saat ini"):format(label), "err")
+		end
+		local ok, err = pcall(fire, { code })
+		log(("TES %s remote: %s"):format(label, ok and "terkirim" or tostring(err)))
+	end
+
+	local r8 = row(28)
+	local bDiag = btn(r8, "Diagnosa", 0, 0.5, GREY)
+	local bCopy = btn(r8, "Salin Log", 0.5, 0.5, GREY)
+	local r9 = row(28)
+	local bTS = btn(r9, "Tes Skip", 0, 0.5, GREY)
+	local bTA = btn(r9, "Tes Play Again", 0.5, 0.5, GREY)
+	logFrame.LayoutOrder = order + 1
+	bDiag.Activated:Connect(function() safe(diagnose) end)
+	bCopy.Activated:Connect(function()
+		if setclipboard then
+			setclipboard(table.concat(logBuf, "\n"))
+			log(("Log disalin ke clipboard (%d baris)"):format(#logBuf), "ok")
+		else
+			log("setclipboard tidak tersedia di executor ini", "err")
+		end
+	end)
+	bTS.Activated:Connect(function() safe(function() testBtn("skip", { "skip" }, "auto", CODE.SKIP, "skip") end) end)
+	bTA.Activated:Connect(function() safe(function() testBtn("again", { "play again" }, nil, CODE.PLAYAGAIN, "play again") end) end)
+end
+
 bRec.Activated:Connect(function() if rec.on then stopRec() else startRec() end end)
 bPlay.Activated:Connect(startPlay)
 bStop.Activated:Connect(function() stopRec() stopPlay() end)
@@ -1100,6 +1177,31 @@ bSave.Activated:Connect(function() if rec.on then stopRec() end saveMacro(nameBo
 bAutoSpeed.Activated:Connect(function() cfg.autoSpeed = not cfg.autoSpeed saveCfg() refreshUI() speedState.applied = false end)
 b15.Activated:Connect(function() cfg.speed = 1.5 saveCfg() refreshUI() speedState.applied = false end)
 b2.Activated:Connect(function() cfg.speed = 2 saveCfg() refreshUI() speedState.applied = false end)
+
+-- Auto play again: mandiri (tidak bergantung deteksi hasil). Klik begitu tombol 'Play Again' terlihat.
+task.spawn(function()
+	local lastClick, announcedA = 0, false
+	while ALIVE do
+		task.wait(1)
+		local ok, e = pcall(function()
+			if not cfg.autoReplay then announcedA = false return end
+			if not announcedA then
+				announcedA = true
+				log("Auto Play Again aktif: menunggu tombol Play Again muncul", "ok")
+			end
+			if os.clock() - lastClick < 6 then return end
+			local pb = findText("again", { "play again" }, "starts")
+			if not pb or pb.AbsoluteSize.X <= 0 then return end
+			task.wait(1.5) -- tunggu animasi tombol selesai
+			if not (pb.Parent and visibleGui(pb)) then return end
+			lastClick = os.clock()
+			local sig, tap = clickObj(pb)
+			pcall(fire, { CODE.PLAYAGAIN })
+			log(("Auto Play Again: klik %s | sinyal=%s tap=%s + remote"):format(pb:GetFullName(), tostring(sig), tostring(tap)), "ok")
+		end)
+		if not ok then log("Error auto play again: " .. tostring(e), "err") task.wait(3) end
+	end
+end)
 
 -- Auto speed: kirim SEKALI hanya ketika wave 1 terdeteksi (reset saat wave > 1 / match baru)
 task.spawn(function()
