@@ -352,7 +352,16 @@ getgenv().TDM_HANDLER = function(remote, args)
 	local inner = outer[1]
 	local code = inner[1]
 	local lk = (learn.skip and "skip") or (learn.again and "again") or nil
-	if lk then learn.hit = true end
+	if lk then
+		learn.hit = true
+		if type(code) == "string" then
+			local hex = {}
+			for i = 1, math.min(#code, 8) do hex[#hex + 1] = string.format("%02X", code:byte(i)) end
+			log(("[belajar] tertangkap: elemen=%d, [2]=%s, kode=%s"):format(#inner, typeof(inner[2]), table.concat(hex, " ")))
+		else
+			log("[belajar] tertangkap: kode bukan string (" .. typeof(code) .. ")")
+		end
+	end
 	if lk and inner[2] == nil and type(code) == "string" and #code > 1 then
 		learn.skip, learn.again = false, false
 		if lk == "skip" then CODE.SKIP = code cfg.codeSkip = code else CODE.PLAYAGAIN = code cfg.codeAgain = code end
@@ -375,7 +384,7 @@ getgenv().TDM_SPEEDREMOTE = SpeedRemote
 if not getgenv().TDM_HOOKED3 then
 	getgenv().TDM_HOOKED3 = true
 	local function capture(self, ...)
-		if (self == getgenv().TDM_REMOTE or self == getgenv().TDM_SPEEDREMOTE) and not checkcaller() then
+		if (self == getgenv().TDM_REMOTE or self == getgenv().TDM_SPEEDREMOTE) and not selfFiring then
 			local h = getgenv().TDM_HANDLER
 			if h then task.spawn(h, self, { ... }) end
 		end
@@ -421,7 +430,9 @@ local function applySpeed(silent)
 		if not silent then log("MatchSpeedControl tidak ditemukan", "err") end
 		return
 	end
+	selfFiring = true
 	r:FireServer("SetSpeed", cfg.speed)
+	selfFiring = false
 	if not silent then log(("Auto speed x%s dikirim (record memakai x%s)"):format(cfg.speed, macro.speed or 1), "ok") end
 end
 
@@ -955,7 +966,7 @@ local function startLearn(kind, label)
 	learn.hit = false
 	log(("Hook: %s"):format(tostring(getgenv().TDM_HOOKSTATUS)))
 	log("Sekarang klik tombol " .. label .. " di game (sekali saja)...", "ok")
-	task.delay(8, function()
+	task.delay(15, function()
 		if (learn.skip or learn.again) then
 			if learn.hit then
 				log("Hook aktif, tapi klik belum cocok. Klik tombolnya sekali lagi.", "err")
