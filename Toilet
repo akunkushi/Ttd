@@ -43,6 +43,8 @@ pcall(function()
 		for k, v in pairs(HttpService:JSONDecode(readfile(CFGFILE))) do cfg[k] = v end
 	end
 end)
+if cfg.codeSkip then CODE.SKIP = cfg.codeSkip end
+if cfg.codeAgain then CODE.PLAYAGAIN = cfg.codeAgain end
 local function saveCfg() pcall(function() writefile(CFGFILE, HttpService:JSONEncode(cfg)) end) end
 
 ------------------------------------------------------------
@@ -261,6 +263,7 @@ local macro = { name = "", steps = {}, speed = 1 }
 local rec = { on = false, inst2id = {}, nextId = 1, seq = 0 }
 local play = { on = false, token = 0, id2inst = {}, claimed = {} }
 local state = { resultSeen = false }
+local learn = { skip = false, again = false }
 local refreshUI = function() end
 
 local selfFiring = false
@@ -344,6 +347,14 @@ getgenv().TDM_HANDLER = function(remote, args)
 	if type(outer) ~= "table" or type(outer[1]) ~= "table" then return end
 	local inner = outer[1]
 	local code = inner[1]
+	local lk = (learn.skip and "skip") or (learn.again and "again") or nil
+	if lk and inner[2] == nil and type(code) == "string" and #code > 1 then
+		learn.skip, learn.again = false, false
+		if lk == "skip" then CODE.SKIP = code cfg.codeSkip = code else CODE.PLAYAGAIN = code cfg.codeAgain = code end
+		saveCfg()
+		log(("Kode %s dipelajari (panjang %d karakter) dan disimpan"):format(lk == "skip" and "skip wave" or "play again", #code), "ok")
+		return
+	end
 	if code == CODE.PLACE and typeof(inner[3]) == "Vector3" then
 		local name, pos, r = inner[2], inner[3], inner[4]
 		task.spawn(onPlace, name, pos, r)
@@ -376,11 +387,22 @@ end
 ------------------------------------------------------------
 local function stopped(token) return not play.on or token ~= play.token end
 
-local function applySpeed()
-	if cfg.autoSpeed and SpeedRemote then
-		SpeedRemote:FireServer("SetSpeed", cfg.speed)
-		log(("Auto speed x%s (record memakai x%s)"):format(cfg.speed, macro.speed or 1))
+local function getSpeedRemote()
+	if not SpeedRemote or not SpeedRemote.Parent then
+		SpeedRemote = RS:FindFirstChild("MatchSpeedControl")
+		getgenv().TDM_SPEEDREMOTE = SpeedRemote
 	end
+	return SpeedRemote
+end
+local function applySpeed(silent)
+	if not cfg.autoSpeed then return end
+	local r = getSpeedRemote()
+	if not r then
+		if not silent then log("MatchSpeedControl tidak ditemukan", "err") end
+		return
+	end
+	r:FireServer("SetSpeed", cfg.speed)
+	if not silent then log(("Auto speed x%s dikirim (record memakai x%s)"):format(cfg.speed, macro.speed or 1), "ok") end
 end
 
 local function doStep(step)
@@ -471,9 +493,9 @@ local function startPlay()
 	refreshUI()
 	task.spawn(function()
 		log(("PLAY mulai: %d step | Cash %s"):format(#macro.steps, fmt(getCash())), "ok")
+		applySpeed()
 		repeat
 			play.id2inst, play.claimed = {}, listTroops()
-			applySpeed()
 			local done = true
 			for i, step in ipairs(macro.steps) do
 				if stopped(token) then done = false break end
@@ -485,12 +507,10 @@ local function startPlay()
 			if not cfg.autoReplay then break end
 			while not stopped(token) and not state.resultSeen do task.wait(0.5) end
 			if stopped(token) then break end
-			task.wait(3)
-			log("Play again...")
-			fire({ CODE.PLAYAGAIN })
+			-- Play again dikirim oleh watcher hasil match (Auto Replay). Tunggu match baru.
 			local t = os.clock()
-			while state.resultSeen and os.clock() - t < 20 and not stopped(token) do task.wait(0.5) end
-			task.wait(3)
+			while state.resultSeen and os.clock() - t < 60 and not stopped(token) do task.wait(0.5) end
+			task.wait(4)
 		until stopped(token)
 		if token == play.token then play.on = false refreshUI() end
 	end)
@@ -547,8 +567,24 @@ task.spawn(function()
 			saveCfg()
 			log(("Hasil match: %s | Win %d / Lose %d"):format(kind:upper(), cfg.wins, cfg.loses), kind == "win" and "ok" or "err")
 			refreshUI()
+			if cfg.autoReplay then
+				task.spawn(function()
+					task.wait(3)
+					local n = 0
+					while ALIVE and cfg.autoReplay and state.resultSeen and n < 6 do
+						n += 1
+						log(("Auto play again (percobaan %d)"):format(n), "ok")
+						pcall(fire, { CODE.PLAYAGAIN })
+						task.wait(5)
+					end
+				end)
+			end
 		elseif not kind then
-			state.resultSeen = false
+			if state.resultSeen then
+				state.resultSeen = false
+				-- match baru: kirim speed SEKALI saja
+				task.delay(4, function() if ALIVE then pcall(applySpeed) end end)
+			end
 		end
 	end
 end)
@@ -870,27 +906,46 @@ end)
 
 -- Auto skip wave: kirim skip tiap ~1.5 detik selama ON (tidak dicatat ke makro)
 task.spawn(function()
-	local lastWave
+	local lastWave, announced = nil, false
 	while ALIVE do
 		task.wait(1.5)
 		if cfg.autoSkip and not state.resultSeen then
-			pcall(fire, { CODE.SKIP })
+			local ok, err = pcall(fire, { CODE.SKIP })
+			if not announced then
+				announced = true
+				log(ok and ("Auto skip mengirim kode (panjang %d). Kalau wave tidak maju, tekan 'Pelajari Skip'."):format(#CODE.SKIP) or ("Auto skip error: " .. tostring(err)), ok and nil or "err")
+			end
 			local w = getWave()
 			if w and w ~= lastWave then
 				lastWave = w
 				log(("Auto skip wave (wave %s) | Cash %s"):format(fmt(w), fmt(getCash())))
 			end
+		elseif not cfg.autoSkip then
+			announced = false
 		end
 	end
+end)
+
+local r7 = row(28)
+logFrame.LayoutOrder = order + 1
+local bLearn = btn(r7, "Pelajari Skip", 0, 0.5, BLUE)
+local bLearn2 = btn(r7, "Pelajari Play Again", 0.5, 0.5, BLUE)
+bLearn.Activated:Connect(function()
+	learn.skip, learn.again = true, false
+	log("Sekarang klik tombol SKIP WAVE di game (sekali saja)...", "ok")
+end)
+bLearn2.Activated:Connect(function()
+	learn.again, learn.skip = true, false
+	log("Sekarang klik tombol PLAY AGAIN di game (sekali saja)...", "ok")
 end)
 
 bRec.Activated:Connect(function() if rec.on then stopRec() else startRec() end end)
 bPlay.Activated:Connect(startPlay)
 bStop.Activated:Connect(function() stopRec() stopPlay() end)
 bSave.Activated:Connect(function() if rec.on then stopRec() end saveMacro(nameBox.Text) refreshList() end)
-bAutoSpeed.Activated:Connect(function() cfg.autoSpeed = not cfg.autoSpeed saveCfg() refreshUI() if cfg.autoSpeed and play.on then applySpeed() end end)
-b15.Activated:Connect(function() cfg.speed = 1.5 saveCfg() refreshUI() if cfg.autoSpeed then applySpeed() end end)
-b2.Activated:Connect(function() cfg.speed = 2 saveCfg() refreshUI() if cfg.autoSpeed then applySpeed() end end)
+bAutoSpeed.Activated:Connect(function() cfg.autoSpeed = not cfg.autoSpeed saveCfg() refreshUI() applySpeed() end)
+b15.Activated:Connect(function() cfg.speed = 1.5 saveCfg() refreshUI() applySpeed() end)
+b2.Activated:Connect(function() cfg.speed = 2 saveCfg() refreshUI() applySpeed() end)
 bRejoin.Activated:Connect(function() cfg.autoPlayRejoin = not cfg.autoPlayRejoin saveCfg() refreshUI() end)
 bReplay.Activated:Connect(function() cfg.autoReplay = not cfg.autoReplay saveCfg() refreshUI() end)
 bClear.Activated:Connect(function() cfg.wins, cfg.loses = 0, 0 saveCfg() refreshUI() log("Win/Lose di-reset ke 0") end)
