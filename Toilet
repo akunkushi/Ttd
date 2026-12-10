@@ -43,6 +43,7 @@ pcall(function()
 		for k, v in pairs(HttpService:JSONDecode(readfile(CFGFILE))) do cfg[k] = v end
 	end
 end)
+cfg.cashSrc = nil -- hasil kalibrasi lama dibuang; default pakai auto-detect (otomatis mengikuti cash match)
 if cfg.codeSkip then CODE.SKIP = cfg.codeSkip end
 if cfg.codeAgain then CODE.PLAYAGAIN = cfg.codeAgain end
 local function saveCfg() pcall(function() writefile(CFGFILE, HttpService:JSONEncode(cfg)) end) end
@@ -197,6 +198,15 @@ local function getCash()
 		return ok and v or nil
 	end
 	if cashFn then
+		-- cek ulang berkala: pindah ke sumber cash match kalau berbeda dari yang tersimpan (mis. cash lobby)
+		if os.clock() - lastCashFind > 10 then
+			lastCashFind = os.clock()
+			local f, s = findCash()
+			if f and s ~= cashSrc then
+				cashFn, cashSrc = f, s
+				log("Cash source berganti: " .. s, "ok")
+			end
+		end
 		local ok, v = pcall(cashFn)
 		if ok and v then return v end
 		cashFn = nil
@@ -777,6 +787,7 @@ task.spawn(function()
 			if state.resultSeen and state.none >= 3 then
 				state.resultSeen = false
 				speedState.applied = false
+				lastCashFind = 0
 			end
 		end
 		if kind then state.none = 0 end
@@ -1038,19 +1049,13 @@ local bCal = btn(r6, "Kalibrasi Cash", 0, 0.6, BLUE)
 local bCalReset = btn(r6, "Reset Cash", 0.6, 0.4, GREY)
 bCal.Activated:Connect(calibrateCash)
 bCalReset.Activated:Connect(function()
-	if not cfg.cashSrc then
-		log("Belum ada sumber cash tersimpan, mulai kalibrasi...")
-		calibrateCash()
-		return
-	end
+	cfg.cashSrc = nil
 	srcInst = nil
-	local inst = getSrcInst(cfg.cashSrc, true)
-	if inst then
-		saveCfg()
-		log(("Cash tersimpan: %s | nilai sekarang %s"):format(inst:GetFullName(), fmt(getCash())), "ok")
-	else
-		log("Sumber cash tersimpan tidak ditemukan di match ini. Jalankan Kalibrasi Cash sekali lagi.", "err")
-	end
+	cashFn, cashSrc = nil, nil
+	lastCashFind = 0
+	saveCfg()
+	local v = getCash()
+	log(("Reset Cash: auto-detect ulang | sumber=%s | nilai sekarang %s"):format(tostring(cashSrc), fmt(v)), "ok")
 end)
 
 local logFrame = mk("ScrollingFrame", { Size = UDim2.new(1, -6, 0, 110), BackgroundColor3 = Color3.fromRGB(14, 15, 20), BorderSizePixel = 0, ScrollBarThickness = 3, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), LayoutOrder = (function() order += 1 return order end)() }, body)
