@@ -50,6 +50,7 @@ pcall(function()
 	end
 end)
 cfg.cashSrc = nil -- hasil kalibrasi lama dibuang; default pakai auto-detect (otomatis mengikuti cash match)
+if cfg.codePlace then CODE.PLACE = cfg.codePlace end
 if cfg.codeSkip then CODE.SKIP = cfg.codeSkip end
 if cfg.codeAgain then CODE.PLAYAGAIN = cfg.codeAgain end
 if cfg.codeUpgrade then CODE.UPGRADE = cfg.codeUpgrade end
@@ -86,7 +87,7 @@ end
 local OPFILE = FOLDER .. "/_opcodes.json"
 local opsSig = ""
 local function opsSnapshot()
-	return HttpService:JSONEncode({ skip = CODE.SKIP, again = CODE.PLAYAGAIN, up = CODE.UPGRADE, sell = CODE.SELL, tower = cfg.towerCodes })
+	return HttpService:JSONEncode({ place = CODE.PLACE, skip = CODE.SKIP, again = CODE.PLAYAGAIN, up = CODE.UPGRADE, sell = CODE.SELL, tower = cfg.towerCodes })
 end
 local function readOps()
 	local ok, d = pcall(function()
@@ -106,6 +107,7 @@ local function unionTower(list)
 	end
 end
 local function applyOps(d)
+	if type(d.place) == "string" then CODE.PLACE = d.place end
 	if type(d.skip) == "string" then CODE.SKIP = d.skip end
 	if type(d.again) == "string" then CODE.PLAYAGAIN = d.again end
 	if type(d.up) == "string" then CODE.UPGRADE = d.up end
@@ -600,7 +602,13 @@ getgenv().TDM_HANDLER = function(remote, args)
 		log(("Kode %s dipelajari (panjang %d karakter) dan disimpan"):format(lk == "skip" and "skip wave" or "play again", #code), "ok")
 		return
 	end
-	if code == CODE.PLACE and typeof(inner[3]) == "Vector3" then
+	if type(code) == "string" and type(inner[2]) == "string" and typeof(inner[3]) == "Vector3" then
+		if code ~= CODE.PLACE then
+			log(("Opcode PLACE diperbarui: %s -> %s"):format(hexs(CODE.PLACE), hexs(code)), "ok")
+			CODE.PLACE = code
+			cfg.codePlace = code
+			saveCfg()
+		end
 		local name, pos, r = inner[2], inner[3], inner[4]
 		task.spawn(onPlace, name, pos, r)
 	elseif typeof(inner[2]) == "Instance" and code ~= CODE.PLAYAGAIN and code ~= CODE.SKIP then
@@ -715,6 +723,15 @@ local uiUpgrade -- didefinisikan setelah clickObj
 local function doStep(step, tries)
 	tries = tries or 0
 	if step.t == "place" then
+		-- place gagal 4x: kode place mungkin berubah. Berhenti mengirim kode yang sama; tunggu kode baru (place manual 1x).
+		if tries >= 4 then
+			play.placeFailCode = play.placeFailCode or CODE.PLACE
+			if CODE.PLACE == play.placeFailCode then
+				if tries == 4 then log("Place gagal 4x: opcode place mungkin berubah. Lakukan 1x PLACE MANUAL agar kode dipelajari. Kode lama tidak dikirim lagi.", "err") end
+				return false
+			end
+			play.placeFailCode = nil
+		end
 		local before = listTroops()
 		local pos = Vector3.new(step.x, step.y, step.z)
 		fire({ CODE.PLACE, step.name, pos, step.r })
@@ -1465,15 +1482,12 @@ task.spawn(function()
 			end
 		elseif cfg.autoSkip then
 			waitLogged = false
+			-- hanya klik tombol Skip di layar. Kode remote TIDAK dipakai: opcode berubah-ubah dan bisa jadi 'Lobby'.
 			local sb = findText("skip", { "skip" }, "auto")
-			local ok, err, via = true, nil, "UI+remote"
+			local ok, err, via = true, nil, "UI"
 			if sb then
 				everBtn = true
 				clickObj(sb)
-				pcall(fire, { CODE.SKIP })
-			elseif not everBtn then
-				via = "remote"
-				ok, err = pcall(fire, { CODE.SKIP })
 			end
 			if not announced then
 				announced = true
@@ -1577,7 +1591,7 @@ do
 			log("setclipboard tidak tersedia di executor ini", "err")
 		end
 	end)
-	bTS.Activated:Connect(function() safe(function() testBtn("skip", { "skip" }, "auto", CODE.SKIP, "skip") end) end)
+	bTS.Activated:Connect(function() safe(function() testBtn("skip", { "skip" }, "auto", nil, "skip") end) end)
 	bTA.Activated:Connect(function() safe(function() testBtn("again", { "play again" }, nil, nil, "play again") end) end)
 end
 
