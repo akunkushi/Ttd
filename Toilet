@@ -73,10 +73,12 @@ end
 ------------------------------------------------------------
 local uiLog
 local logBuf = {}
+local logDirty = false
 local function log(msg, kind)
 	print("[TDM] " .. msg)
 	local line = os.date("%H:%M:%S") .. " " .. msg
 	logBuf[#logBuf + 1] = line
+	logDirty = true
 	if #logBuf > 400 then table.remove(logBuf, 1) end
 	if uiLog then uiLog(line, kind) end
 end
@@ -135,6 +137,35 @@ local function loadOps()
 	end
 end
 pcall(loadOps)
+
+------------------------------------------------------------
+-- Log tersimpan ke file (bertahan setelah teleport) untuk melacak penyebab teleport ke lobby
+------------------------------------------------------------
+local LOGFILE = FOLDER .. "/_lastlog_" .. tostring(lp.UserId) .. ".txt"
+local prevLines = {}
+pcall(function()
+	if isfile(LOGFILE) then
+		for line in readfile(LOGFILE):gmatch("[^\n]+") do prevLines[#prevLines + 1] = line end
+	end
+end)
+local function flushLog()
+	if not logDirty then return end
+	logDirty = false
+	local from = math.max(1, #logBuf - 60)
+	pcall(writefile, LOGFILE, table.concat(logBuf, "\n", from))
+end
+task.spawn(function()
+	while ALIVE do
+		task.wait(2)
+		flushLog()
+	end
+end)
+pcall(function()
+	lp.OnTeleport:Connect(function(st)
+		log("TELEPORT dimulai: " .. tostring(st) .. " | PlaceId=" .. tostring(game.PlaceId), "err")
+		flushLog()
+	end)
+end)
 
 ------------------------------------------------------------
 -- Remotes
@@ -427,6 +458,12 @@ local refreshUI = function() end
 
 local selfFiring = false
 local function fire(inner)
+	local c0 = inner[1]
+	if type(c0) == "string" then
+		local t = {}
+		for i = 1, math.min(#c0, 6) do t[#t + 1] = string.format("%02X", c0:byte(i)) end
+		log("-> remote " .. table.concat(t, " ") .. (typeof(inner[2]) == "Instance" and (" " .. inner[2].Name) or ""))
+	end
 	selfFiring = true
 	DataRemote:FireServer({ inner })
 	selfFiring = false
@@ -1052,7 +1089,7 @@ local function findText(key, words, excl)
 	local pg = lp:FindFirstChild("PlayerGui")
 	if not pg then return nil end
 	for _, d in ipairs(pg:GetDescendants()) do
-		if (d:IsA("TextLabel") or d:IsA("TextButton")) and #d.Text < 30 and not d:FindFirstAncestor("TDMacroGui") then
+		if (d:IsA("TextLabel") or d:IsA("TextButton")) and #d.Text < 30 and not d:FindFirstAncestor("TDMacroGui") and not d:GetFullName():lower():find("lobby", 1, true) then
 			local t = plain(d.Text)
 			for _, w in ipairs(words) do
 				if t:find(w, 1, true) and not (excl and t:find(excl, 1, true)) and visibleGui(d) then
@@ -1072,7 +1109,7 @@ local function clickObj(obj)
 	local sig = false
 	if b and b:IsA("GuiButton") then sig = clickBtn(b) end
 	local tap = false
-	if VIM then
+	if VIM and not sig then
 		tap = pcall(function()
 			local c = obj.AbsolutePosition + obj.AbsoluteSize / 2
 			local sg = obj:FindFirstAncestorWhichIsA("ScreenGui")
@@ -1664,6 +1701,12 @@ setMin(true)
 refreshList()
 refreshUI()
 log("TD Macro siap. Config sebelumnya dimuat.", "ok")
+log(("PlaceId=%s | JobId=%s"):format(tostring(game.PlaceId), tostring(game.JobId)))
+if #prevLines > 0 then
+	log("--- LOG SESI SEBELUMNYA (sebelum teleport/keluar) ---", "err")
+	for i = math.max(1, #prevLines - 24), #prevLines do log("[lalu] " .. prevLines[i]) end
+	log("--- akhir log sesi sebelumnya ---", "err")
+end
 log("Tekan Record di awal match, lalu place/upgrade/sell.")
 
 if cfg.autoPlayRejoin and cfg.selected ~= "" then
