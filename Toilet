@@ -61,7 +61,11 @@ for _, c in ipairs({ "\u{2042}y", "\u{2042}z", "\u{2042}u", CODE.UPGRADE, CODE.S
 	for _, x in ipairs(cfg.towerCodes) do if x == c then have = true end end
 	if not have then table.insert(cfg.towerCodes, c) end
 end
-local function saveCfg() pcall(function() writefile(CFGFILE, HttpService:JSONEncode(cfg)) end) end
+local saveOps
+local function saveCfg()
+	pcall(function() writefile(CFGFILE, HttpService:JSONEncode(cfg)) end)
+	if saveOps then pcall(saveOps) end
+end
 
 ------------------------------------------------------------
 -- Log
@@ -75,6 +79,60 @@ local function log(msg, kind)
 	if #logBuf > 400 then table.remove(logBuf, 1) end
 	if uiLog then uiLog(line, kind) end
 end
+
+------------------------------------------------------------
+-- Opcode bersama (satu file untuk semua akun / Delta clone)
+------------------------------------------------------------
+local OPFILE = FOLDER .. "/_opcodes.json"
+local opsSig = ""
+local function opsSnapshot()
+	return HttpService:JSONEncode({ skip = CODE.SKIP, again = CODE.PLAYAGAIN, up = CODE.UPGRADE, sell = CODE.SELL, tower = cfg.towerCodes })
+end
+local function readOps()
+	local ok, d = pcall(function()
+		if isfile(OPFILE) then return HttpService:JSONDecode(readfile(OPFILE)) end
+	end)
+	if ok and type(d) == "table" then return d end
+end
+local function unionTower(list)
+	if type(list) ~= "table" then return end
+	cfg.towerCodes = cfg.towerCodes or {}
+	for _, c in ipairs(list) do
+		if type(c) == "string" then
+			local have = false
+			for _, x in ipairs(cfg.towerCodes) do if x == c then have = true end end
+			if not have then table.insert(cfg.towerCodes, c) end
+		end
+	end
+end
+local function applyOps(d)
+	if type(d.skip) == "string" then CODE.SKIP = d.skip end
+	if type(d.again) == "string" then CODE.PLAYAGAIN = d.again end
+	if type(d.up) == "string" then CODE.UPGRADE = d.up end
+	if type(d.sell) == "string" then CODE.SELL = d.sell end
+	unionTower(d.tower)
+end
+-- tulis hanya kalau kode berubah (supaya tidak menimpa kode terbaru akun lain dengan data lama)
+saveOps = function()
+	if opsSnapshot() == opsSig then return end
+	local d = readOps()
+	if d then unionTower(d.tower) end
+	opsSig = opsSnapshot()
+	pcall(writefile, OPFILE, opsSig)
+end
+local function loadOps()
+	local d = readOps()
+	if d then
+		local before = opsSnapshot()
+		applyOps(d)
+		opsSig = opsSnapshot()
+		if opsSig ~= before then log("Opcode dimuat dari file bersama", "ok") end
+	else
+		opsSig = ""
+		saveOps() -- file belum ada: buat dari kode akun ini
+	end
+end
+pcall(loadOps)
 
 ------------------------------------------------------------
 -- Remotes
@@ -813,6 +871,7 @@ local function startPlay()
 		repeat
 			play.id2inst, play.claimed = {}, listTroops()
 			play.placeSteps, play.tried, play.fails, play.triedSell, play.failsSell = {}, {}, {}, {}, {}
+			pcall(loadOps) -- ambil kode terbaru dari file bersama tiap match baru
 			play.resBase = state.resultCount
 			-- ada intermission ~20 detik sebelum wave 1: tunggu wave 1 muncul dulu
 			local strict, notified = not firstIter, false
