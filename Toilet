@@ -54,6 +54,13 @@ if cfg.codeSkip then CODE.SKIP = cfg.codeSkip end
 if cfg.codeAgain then CODE.PLAYAGAIN = cfg.codeAgain end
 if cfg.codeUpgrade then CODE.UPGRADE = cfg.codeUpgrade end
 if cfg.codeSell then CODE.SELL = cfg.codeSell end
+-- kode tower yang pernah terlihat di game ini (upgrade/sell berpindah-pindah di antaranya)
+cfg.towerCodes = cfg.towerCodes or {}
+for _, c in ipairs({ "\u{2042}y", "\u{2042}z", "\u{2042}u", CODE.UPGRADE, CODE.SELL }) do
+	local have = false
+	for _, x in ipairs(cfg.towerCodes) do if x == c then have = true end end
+	if not have then table.insert(cfg.towerCodes, c) end
+end
 local function saveCfg() pcall(function() writefile(CFGFILE, HttpService:JSONEncode(cfg)) end) end
 
 ------------------------------------------------------------
@@ -353,7 +360,7 @@ end
 ------------------------------------------------------------
 local macro = { name = "", steps = {}, speed = 1 }
 local rec = { on = false, inst2id = {}, nextId = 1, seq = 0 }
-local play = { on = false, token = 0, id2inst = {}, claimed = {} }
+local play = { on = false, token = 0, id2inst = {}, claimed = {}, tried = {}, fails = {}, triedSell = {}, failsSell = {} }
 local state = { resultSeen = false, none = 0, resultCount = 0 }
 local learn = { skip = false, again = false }
 local refreshUI = function() end
@@ -601,18 +608,33 @@ local function applySpeed(silent)
 	if not silent then log(("Auto speed x%s dikirim (record memakai x%s)"):format(cfg.speed, macro.speed or 1), "ok") end
 end
 
--- Opcode upgrade/sell kadang tertukar antar match. Kalau hasil kirim ternyata kebalikannya, tukar kodenya.
-local function swapOpcodes(why)
-	if (play.swaps or 0) >= 1 then
-		log("Opcode sudah ditukar sekali di match ini, tidak ditukar lagi (" .. why .. ")", "err")
-		return false
+-- Opcode upgrade/sell BERUBAH antar match (bisa tertukar, bisa pindah ke huruf lain).
+-- Cari yang benar dengan mencoba kode tower yang pernah terlihat, dinilai dari HASILNYA.
+local function towerCandidates()
+	local out = {}
+	for _, c in ipairs(cfg.towerCodes or {}) do
+		if c ~= CODE.PLACE and c ~= CODE.SKIP and c ~= CODE.PLAYAGAIN then out[#out + 1] = c end
 	end
-	play.swaps = (play.swaps or 0) + 1
-	CODE.UPGRADE, CODE.SELL = CODE.SELL, CODE.UPGRADE
-	cfg.codeUpgrade, cfg.codeSell = CODE.UPGRADE, CODE.SELL
+	return out
+end
+local function nextCode(tried, exclude)
+	for _, c in ipairs(towerCandidates()) do
+		if not tried[c] and c ~= exclude then return c end
+	end
+end
+local function setUpgradeCode(c, why)
+	if CODE.UPGRADE ~= c then
+		log(("Opcode UPGRADE: %s -> %s (%s)"):format(hexs(CODE.UPGRADE), hexs(c), why), "ok")
+	end
+	CODE.UPGRADE, cfg.codeUpgrade = c, c
 	saveCfg()
-	log(("Opcode TERTUKAR terdeteksi (%s). Sekarang upgrade=%s sell=%s"):format(why, hexs(CODE.UPGRADE), hexs(CODE.SELL)), "ok")
-	return true
+end
+local function setSellCode(c, why)
+	if CODE.SELL ~= c then
+		log(("Opcode SELL: %s -> %s (%s)"):format(hexs(CODE.SELL), hexs(c), why), "ok")
+	end
+	CODE.SELL, cfg.codeSell = c, c
+	saveCfg()
 end
 -- tempatkan ulang tower yang tidak sengaja terjual oleh kode yang salah
 local function replaceTower(id)
@@ -657,43 +679,80 @@ local function doStep(step, tries)
 	if step.t == "upgrade" then
 		local s0, c0, l0 = sig(tower), getCash(), tower:GetAttribute("TroopLevel")
 		local viaRemote = true
-		if tries >= 2 and tries % 2 == 0 and uiUpgrade then
+		local code = CODE.UPGRADE
+		if tries >= 3 and tries % 3 == 0 and uiUpgrade then
 			viaRemote = false
 			log("Upgrade lewat UI (tap tower + tombol Upgrade)...")
 			pcall(uiUpgrade, tower)
 		else
-			fire({ CODE.UPGRADE, tower })
+			play.tried[code] = true
+			fire({ code, tower })
 		end
 		if waitUpgrade(tower, s0, c0, 2.5, l0) then
 			log(("PLAY upgrade #%d OK | Cash %s"):format(step.id, fmt(getCash())), "ok")
+			if viaRemote then setUpgradeCode(code, "terverifikasi") end
+			play.fails[code] = 0
 			return true
 		end
-		-- tower hilang / atribut hilang setelah kirim upgrade = kode itu sebenarnya SELL (opcode tertukar)
+		-- tower/atribut hilang setelah kirim = kode itu SELL
 		local c1 = getCash()
 		local gone = not alive(tower) or (type(l0) == "number" and tower:GetAttribute("TroopLevel") == nil)
 		if viaRemote and gone and ((c0 and c1 and c1 > c0) or alive(tower)) then
-			if swapOpcodes("kirim upgrade, tower malah terjual") then
-				task.wait(0.5)
-				replaceTower(step.id)
-			end
+			setSellCode(code, "kirim upgrade, tower malah terjual")
+			local nc = nextCode(play.tried, CODE.SELL)
+			if nc then CODE.UPGRADE = nc end
+			task.wait(0.5)
+			replaceTower(step.id)
 			return false
 		end
+		-- tidak berefek: setelah 2x gagal dengan kode yang sama, coba kode tower lain
+		if viaRemote then
+			play.fails[code] = (play.fails[code] or 0) + 1
+			if play.fails[code] >= 2 then
+				local nc = nextCode(play.tried, CODE.SELL)
+				if nc then
+					log(("Kode upgrade %s tidak berefek, mencoba kode %s"):format(hexs(code), hexs(nc)), "err")
+					CODE.UPGRADE = nc
+				else
+					log("Semua kode tower sudah dicoba. Lakukan 1x UPGRADE MANUAL pada tower mana pun supaya kode benar dipelajari.", "err")
+					play.tried, play.fails = {}, {}
+				end
+			end
+		end
 		if tries < 3 then
-			log(("Diag upgrade #%d: kode=%s tower=%s | data sebelum=[%s] sesudah=[%s] | cash %s -> %s | biaya tercatat ~%s"):format(
-				step.id, hexs(CODE.UPGRADE), tower:GetFullName(), s0, sig(tower), fmt(c0), fmt(getCash()), fmt(step.cost)), "err")
+			log(("Diag upgrade #%d: kode=%s | level %s -> %s | cash %s -> %s | biaya tercatat ~%s"):format(
+				step.id, hexs(code), tostring(l0), tostring(tower:GetAttribute("TroopLevel")), fmt(c0), fmt(getCash()), fmt(step.cost)), "err")
 		end
 		return false
 	elseif step.t == "sell" then
 		local l0 = tower:GetAttribute("TroopLevel")
-		fire({ CODE.SELL, tower })
+		local code = CODE.SELL
+		play.triedSell[code] = true
+		fire({ code, tower })
 		if waitGone(tower, 2.5, l0) then
 			log(("PLAY sell #%d OK | Cash %s"):format(step.id, fmt(getCash())), "ok")
+			setSellCode(code, "terverifikasi")
+			play.failsSell[code] = 0
 			return true
 		end
-		-- level naik setelah kirim sell = kode itu sebenarnya UPGRADE (opcode tertukar)
+		-- level naik setelah kirim sell = kode itu UPGRADE
 		local l1 = alive(tower) and tower:GetAttribute("TroopLevel")
 		if type(l0) == "number" and type(l1) == "number" and l1 > l0 then
-			swapOpcodes("kirim sell, tower malah ter-upgrade")
+			setUpgradeCode(code, "kirim sell, tower malah ter-upgrade")
+			local nc = nextCode(play.triedSell, CODE.UPGRADE)
+			if nc then CODE.SELL = nc end
+			return false
+		end
+		play.failsSell[code] = (play.failsSell[code] or 0) + 1
+		if play.failsSell[code] >= 2 then
+			local nc = nextCode(play.triedSell, CODE.UPGRADE)
+			if nc then
+				log(("Kode sell %s tidak berefek, mencoba kode %s"):format(hexs(code), hexs(nc)), "err")
+				CODE.SELL = nc
+			else
+				log("Semua kode tower sudah dicoba untuk sell. Lakukan 1x SELL MANUAL agar kode benar dipelajari.", "err")
+				play.triedSell, play.failsSell = {}, {}
+			end
 		end
 		return false
 	end
@@ -753,7 +812,7 @@ local function startPlay()
 		local firstIter = true
 		repeat
 			play.id2inst, play.claimed = {}, listTroops()
-			play.placeSteps, play.swaps = {}, 0
+			play.placeSteps, play.tried, play.fails, play.triedSell, play.failsSell = {}, {}, {}, {}, {}
 			play.resBase = state.resultCount
 			-- ada intermission ~20 detik sebelum wave 1: tunggu wave 1 muncul dulu
 			local strict, notified = not firstIter, false
